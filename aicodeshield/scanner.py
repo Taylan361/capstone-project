@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 MAX_FILE_BYTES = 1_048_576
 MAX_LOCKFILE_BYTES = 5_242_880
 LOCKFILE_NAMES = {"package-lock.json", "npm-shrinkwrap.json"}
-SKIP_DIRECTORIES = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache"}
+SKIP_DIRECTORIES = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build"}
 SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm"}
 
 LIFECYCLE_HOOKS = {"preinstall", "install", "postinstall", "preuninstall", "postuninstall", "prepare", "prepublish"}
@@ -18,14 +18,22 @@ SUSPICIOUS_SCRIPT_PATTERN = re.compile(
 )
 
 STANDALONE_TOKEN_PATTERN = re.compile(
-    r"\b(sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b"
+    r"(?:\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)"
 )
+CONNECTION_URI_SECRET_PATTERN = re.compile(
+    r"(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s'\"`]+:)([^@\s'\"`]+)(@)"
+)
+PEM_PRIVATE_KEY_PATTERN = re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")
 SECRET_ASSIGNMENT_PATTERN = re.compile(
     r"\b([A-Za-z0-9_]*(?:api[_-]?key|secret|password|passwd|token|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*)\b\s*[:=]\s*(['\"])([^'\"\n]{6,})\2",
     re.IGNORECASE,
 )
 
 SQL_KEYWORD_PATTERN = re.compile(r"(?i)\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b")
+USER_SOURCE_PATTERN = re.compile(
+    r"\b(?:request\.(?:args|form|values|json|get_json|data)|req\.(?:query|body|params|headers)|input\s*\(|location\.(?:search|hash)|window\.location)\b"
+)
 
 RULES = [
     {
@@ -81,6 +89,16 @@ RULES = [
         "severity": "high",
         "confidence": "medium",
         "remediation": "Render static templates with auto-escaping enabled (render_template) or escape user input via html.escape().",
+        "extensions": {".py"},
+    },
+    {
+        "id": "PY006",
+        "cwe": "CWE-770",
+        "pattern": re.compile(r"^\s*@(?:app|router|bp|blueprint)\.(?:route|get|post|put|delete)\b"),
+        "title": "Web route handler missing rate-limiting decorator",
+        "severity": "medium",
+        "confidence": "medium",
+        "remediation": "Add a rate-limiting decorator (e.g. @limiter.limit('60/minute')) to protect the endpoint against automated DoS bursts.",
         "extensions": {".py"},
     },
     {
@@ -146,15 +164,60 @@ RULES = [
         "confidence": "medium",
         "remediation": "Remove the value, rotate it if real, and load secrets from a protected environment variable (os.environ / process.env) or secret manager.",
     },
+    {
+        "id": "SEC002",
+        "cwe": "CWE-798",
+        "pattern": CONNECTION_URI_SECRET_PATTERN,
+        "title": "Hard-coded credentials in database or service connection URI",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Remove embedded passwords from connection URIs and inject credentials at runtime from environment variables or a secret vault.",
+    },
+    {
+        "id": "SEC003",
+        "cwe": "CWE-321",
+        "pattern": PEM_PRIVATE_KEY_PATTERN,
+        "title": "Embedded private key material (PEM header)",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Remove private key material from source control, revoke/rotate the key pair, and mount keys via secure runtime secrets.",
+    },
 ]
 
 RULE_BY_ID = {rule["id"]: rule for rule in RULES}
+
+XFILE_RULE_META = {
+    "sql_sink": {
+        "rule_id": "XFILE001",
+        "cwe": "CWE-89",
+        "title": "Cross-file SQL injection via imported database sink helper",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Refactor the imported helper to accept parameterized SQL statements and bound parameter tuples/arrays rather than raw formatted query strings.",
+    },
+    "cmd_sink": {
+        "rule_id": "XFILE002",
+        "cwe": "CWE-78",
+        "title": "Cross-file command/code execution via imported helper",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Avoid forwarding dynamic user input across modules into shell/eval helpers; use argument lists with shell=False or strict allowlists.",
+    },
+    "xss_sink": {
+        "rule_id": "XFILE003",
+        "cwe": "CWE-79",
+        "title": "Cross-file Cross-Site Scripting (XSS) via imported rendering helper",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Escape untrusted input before passing it across modules or replace innerHTML/render_template_string in the helper with textContent/auto-escaped templates.",
+    },
+}
 
 
 def mask_secret_value(raw_value: str) -> str:
     if not isinstance(raw_value, str) or not raw_value:
         return "[REDACTED]"
-    if raw_value.startswith(("sk-", "ghp_", "gho_", "ghs_", "AKIA")):
+    if raw_value.startswith(("sk-", "ghp_", "gho_", "ghs_", "AKIA", "xox", "AIza")):
         prefix = raw_value[:3] if raw_value.startswith("sk-") else raw_value[:4]
         return f"{prefix}****[REDACTED]"
     return "[REDACTED]"
@@ -162,30 +225,105 @@ def mask_secret_value(raw_value: str) -> str:
 
 def redact_line_secrets(line: str) -> str:
     redacted = SECRET_ASSIGNMENT_PATTERN.sub(lambda m: f"{m.group(1)} = '[REDACTED]'", line)
+    redacted = CONNECTION_URI_SECRET_PATTERN.sub(r"\1[REDACTED]\3", redacted)
     redacted = STANDALONE_TOKEN_PATTERN.sub("[REDACTED]", redacted)
+    redacted = PEM_PRIVATE_KEY_PATTERN.sub("[REDACTED_PRIVATE_KEY_HEADER]", redacted)
     return redacted
 
 
-class _PythonSecurityAstVisitor(ast.NodeVisitor):
-    """Deterministic Python AST visitor that eliminates comment/docstring false positives."""
+def _snippet_for_node(lines: list[str], node: ast.AST) -> str:
+    start = getattr(node, "lineno", 1)
+    end = getattr(node, "end_lineno", start) or start
+    start = max(1, start)
+    end = min(len(lines), max(start, min(end, start + 3)))
+    joined = " ".join(l.strip() for l in lines[start - 1 : end] if l.strip())
+    return redact_line_secrets(joined)[:240]
 
-    def __init__(self, lines: list[str]):
+
+def _call_name(func_node) -> str:
+    if isinstance(func_node, ast.Name):
+        return func_node.id
+    if isinstance(func_node, ast.Attribute):
+        parts = []
+        curr = func_node
+        while isinstance(curr, ast.Attribute):
+            parts.append(curr.attr)
+            curr = curr.value
+        if isinstance(curr, ast.Name):
+            parts.append(curr.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _is_dynamic_expr(expr_node: ast.AST, tainted_vars: dict[str, tuple[int, str]] | None = None) -> tuple[bool, str | None]:
+    """Return (is_dynamic_or_tainted, taint_origin_note)."""
+    if isinstance(expr_node, ast.JoinedStr):
+        return True, None
+    if isinstance(expr_node, ast.BinOp) and isinstance(expr_node.op, (ast.Add, ast.Mod)):
+        if not (isinstance(expr_node.left, ast.Constant) and isinstance(expr_node.right, ast.Constant)):
+            return True, None
+    if isinstance(expr_node, ast.Call):
+        if isinstance(expr_node.func, ast.Attribute) and expr_node.func.attr == "format":
+            return True, None
+        cname = _call_name(expr_node.func)
+        if any(src in cname for src in ("request.args", "request.form", "request.values", "request.json", "input")):
+            return True, f"user input call ({cname})"
+    if tainted_vars and isinstance(expr_node, ast.Name) and expr_node.id in tainted_vars:
+        origin_line, origin_kind = tainted_vars[expr_node.id]
+        return True, f"tainted variable '{expr_node.id}' assigned at line {origin_line} ({origin_kind})"
+    if tainted_vars:
+        for child in ast.walk(expr_node):
+            if isinstance(child, ast.Name) and child.id in tainted_vars:
+                origin_line, origin_kind = tainted_vars[child.id]
+                return True, f"derived from tainted '{child.id}' (line {origin_line})"
+    return False, None
+
+
+def _expr_contains_sql_keyword(expr_node: ast.AST, lines: list[str]) -> bool:
+    for node in ast.walk(expr_node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if SQL_KEYWORD_PATTERN.search(node.value):
+                return True
+    lineno = getattr(expr_node, "lineno", 0)
+    if 1 <= lineno <= len(lines):
+        if SQL_KEYWORD_PATTERN.search(lines[lineno - 1]):
+            return True
+    return False
+
+
+class _PythonSecurityAstVisitor(ast.NodeVisitor):
+    """Deterministic Python AST visitor with multi-line intra-procedural taint tracking."""
+
+    def __init__(self, lines: list[str], relative_path: str):
         self.lines = lines
+        self.relative_path = relative_path
         self.findings_by_line_rule: dict[tuple[int, str], dict] = {}
         self.file_has_rate_limiter = any(
-            token in "\n".join(lines) for token in ("limiter", "rate_limit", "RateLimiter", "slowapi", " thrott")
+            token in "\n".join(lines) for token in ("limiter", "rate_limit", "RateLimiter", "slowapi", "throttl")
         )
+        # Stack of variable taint scopes: var_name -> (lineno, kind)
+        self.scope_stack: list[dict[str, tuple[int, str]]] = [{}]
 
-    def _add(self, lineno: int, rule_id: str, custom_rule: dict | None = None):
+    @property
+    def current_taint(self) -> dict[str, tuple[int, str]]:
+        merged: dict[str, tuple[int, str]] = {}
+        for scope in self.scope_stack:
+            merged.update(scope)
+        return merged
+
+    def _mark_tainted(self, name: str, lineno: int, kind: str):
+        self.scope_stack[-1][name] = (lineno, kind)
+
+    def _add(self, node: ast.AST, rule_id: str, taint_trace: str | None = None, custom_rule: dict | None = None):
+        lineno = getattr(node, "lineno", 0)
         if lineno < 1 or lineno > len(self.lines):
             return
         key = (lineno, rule_id)
         if key in self.findings_by_line_rule:
             return
         rule = custom_rule or RULE_BY_ID[rule_id]
-        raw_line = self.lines[lineno - 1].strip()
-        evidence = redact_line_secrets(raw_line)[:240]
-        self.findings_by_line_rule[key] = {
+        evidence = _snippet_for_node(self.lines, node)
+        item = {
             "rule_id": rule["id"],
             "cwe": rule.get("cwe", "CWE-unknown"),
             "title": rule["title"],
@@ -194,31 +332,103 @@ class _PythonSecurityAstVisitor(ast.NodeVisitor):
             "line": lineno,
             "evidence": evidence,
             "remediation": rule["remediation"],
-            "analysis_mode": "ast",
+            "analysis_mode": "ast_taint" if taint_trace else "ast",
         }
+        if taint_trace:
+            item["taint_trace"] = taint_trace
+        self.findings_by_line_rule[key] = item
+
+    def _visit_func(self, node):
+        self.scope_stack.append({})
+        self._check_route_rate_limit(node)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.scope_stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        self._visit_func(node)
+
+    def visit_Assign(self, node: ast.Assign):
+        lineno = getattr(node, "lineno", 0)
+        tainted_map = self.current_taint
+        is_dyn, origin = _is_dynamic_expr(node.value, tainted_map)
+        has_sql = _expr_contains_sql_keyword(node.value, self.lines)
+        val_text = _snippet_for_node(self.lines, node.value)
+
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                var_name = target.id
+                if is_dyn and has_sql:
+                    self._mark_tainted(var_name, lineno, "dynamic_sql")
+                elif USER_SOURCE_PATTERN.search(val_text):
+                    self._mark_tainted(var_name, lineno, "user_input")
+                elif is_dyn:
+                    self._mark_tainted(var_name, lineno, origin or "dynamic_string")
+
+        # Also flag immediate dynamic SQL assignment if no execute call follows in small snippets
+        if is_dyn and has_sql:
+            # Store potential SQL assignment; if executed later, execute line gets taint trace too
+            if not any(isinstance(t, ast.Name) for t in node.targets):
+                self._add(node, "PY003")
+
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        lineno = getattr(node, "lineno", 0)
+        if isinstance(node.target, ast.Name):
+            tainted_map = self.current_taint
+            is_dyn, _ = _is_dynamic_expr(node.value, tainted_map)
+            if is_dyn or isinstance(node.value, ast.Name):
+                prev_kind = tainted_map.get(node.target.id, (lineno, "dynamic_string"))[1]
+                kind = "dynamic_sql" if (_expr_contains_sql_keyword(node.value, self.lines) or prev_kind == "dynamic_sql") else "dynamic_string"
+                self._mark_tainted(node.target.id, lineno, kind)
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
         lineno = getattr(node, "lineno", 0)
-        func_name = self._call_name(node.func)
+        func_name = _call_name(node.func)
+        tainted_map = self.current_taint
 
         if func_name in {"eval", "exec", "builtins.eval", "builtins.exec"}:
-            self._add(lineno, "PY001")
+            trace = None
+            if node.args:
+                _, origin = _is_dynamic_expr(node.args[0], tainted_map)
+                if origin:
+                    trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}"
+            self._add(node, "PY001", taint_trace=trace)
 
         elif func_name in {"subprocess.run", "subprocess.Popen", "subprocess.call", "subprocess.check_output"}:
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    self._add(lineno, "PY002")
+                    trace = None
+                    if node.args:
+                        _, origin = _is_dynamic_expr(node.args[0], tainted_map)
+                        if origin:
+                            trace = f"{self.relative_path}:{origin} -> {func_name}(shell=True) at line {lineno}"
+                    self._add(node, "PY002", taint_trace=trace)
 
         elif func_name in {"os.system", "os.popen"}:
-            self._add(lineno, "PY002")
+            trace = None
+            if node.args:
+                _, origin = _is_dynamic_expr(node.args[0], tainted_map)
+                if origin:
+                    trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}"
+            self._add(node, "PY002", taint_trace=trace)
 
         elif func_name.endswith((".execute", ".executemany", ".raw")) and node.args:
             first_arg = node.args[0]
-            if self._is_dynamic_sql_expr(first_arg):
-                self._add(lineno, "PY003")
+            is_dyn, origin = _is_dynamic_expr(first_arg, tainted_map)
+            if is_dyn:
+                trace = None
+                if origin:
+                    trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}"
+                self._add(node, "PY003", taint_trace=trace)
 
         elif func_name in {"pickle.loads", "pickle.load", "yaml.unsafe_load"}:
-            self._add(lineno, "PY004")
+            self._add(node, "PY004")
 
         elif func_name == "yaml.load":
             has_safe_loader = any(
@@ -227,29 +437,15 @@ class _PythonSecurityAstVisitor(ast.NodeVisitor):
                 if kw.value is not None
             )
             if not has_safe_loader:
-                self._add(lineno, "PY004")
+                self._add(node, "PY004")
 
         elif func_name.endswith(("render_template_string", "mark_safe", "Markup")) and node.args:
             first_arg = node.args[0]
             if not isinstance(first_arg, ast.Constant):
-                self._add(lineno, "PY005")
+                _, origin = _is_dynamic_expr(first_arg, tainted_map)
+                trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}" if origin else None
+                self._add(node, "PY005", taint_trace=trace)
 
-        self.generic_visit(node)
-
-    def visit_Assign(self, node: ast.Assign):
-        lineno = getattr(node, "lineno", 0)
-        if self._is_dynamic_sql_expr(node.value):
-            raw_line = self.lines[lineno - 1] if 1 <= lineno <= len(self.lines) else ""
-            if SQL_KEYWORD_PATTERN.search(raw_line):
-                self._add(lineno, "PY003")
-        self.generic_visit(node)
-
-    def visit_FunctionDef(self, node: ast.FunctionDef):
-        self._check_route_rate_limit(node)
-        self.generic_visit(node)
-
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
-        self._check_route_rate_limit(node)
         self.generic_visit(node)
 
     def _check_route_rate_limit(self, node):
@@ -265,43 +461,270 @@ class _PythonSecurityAstVisitor(ast.NodeVisitor):
             for dec in decorator_texts
         )
         if is_route and not has_limiter_decorator and not self.file_has_rate_limiter:
-            self._add(
-                node.lineno,
-                "PY006",
-                {
-                    "id": "PY006",
-                    "cwe": "CWE-770",
-                    "title": "Web route handler missing rate-limiting decorator",
-                    "severity": "medium",
-                    "confidence": "medium",
-                    "remediation": "Add a rate-limiting decorator (e.g. @limiter.limit('60/minute')) to protect the endpoint against automated DoS bursts.",
-                },
+            self._add(node, "PY006")
+
+
+def _extract_python_sink_wrappers(relative_path: str, content: str) -> dict[tuple[str, str], dict]:
+    """Pass 1 (Python): Index exported helper functions that forward a parameter into a dangerous sink."""
+    wrappers: dict[tuple[str, str], dict] = {}
+    try:
+        tree = ast.parse(content, filename=relative_path)
+    except SyntaxError:
+        return wrappers
+
+    mod_stem = PurePosixPath(relative_path).stem
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        param_names = [arg.arg for arg in node.args.args]
+        if not param_names:
+            continue
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            cname = _call_name(sub.func)
+            sink_type = None
+            if cname.endswith((".execute", ".executemany", ".raw")) and sub.args:
+                sink_type = "sql_sink"
+            elif cname in {"os.system", "os.popen", "eval", "exec"} and sub.args:
+                sink_type = "cmd_sink"
+            elif cname in {"subprocess.run", "subprocess.Popen", "subprocess.call"} and sub.args:
+                if any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in sub.keywords):
+                    sink_type = "cmd_sink"
+            elif cname.endswith(("render_template_string", "mark_safe", "Markup")) and sub.args:
+                sink_type = "xss_sink"
+
+            if sink_type and sub.args:
+                for p_idx, p_name in enumerate(param_names):
+                    if any(isinstance(n, ast.Name) and n.id == p_name for n in ast.walk(sub.args[0])):
+                        wrappers[(mod_stem, node.name)] = {
+                            "sink_type": sink_type,
+                            "param_index": p_idx,
+                            "param_name": p_name,
+                            "def_file": relative_path,
+                            "def_line": getattr(sub, "lineno", node.lineno),
+                            "func_name": node.name,
+                        }
+                        break
+    return wrappers
+
+
+def _extract_js_sink_wrappers(relative_path: str, content: str) -> dict[tuple[str, str], dict]:
+    """Pass 1 (JS/TS): Index exported helper functions wrapping innerHTML, db.query, or child_process.exec."""
+    wrappers: dict[tuple[str, str], dict] = {}
+    mod_stem = PurePosixPath(relative_path).stem
+    fn_pattern = re.compile(
+        r"(?:export\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{([^}]{1,500})\}",
+        re.MULTILINE | re.DOTALL,
+    )
+    for match in fn_pattern.finditer(content):
+        fn_name = match.group(1)
+        params = [p.strip().split("=")[0].strip() for p in match.group(2).split(",") if p.strip()]
+        body = match.group(3)
+        def_line = content[: match.start()].count("\n") + 1
+        for p_idx, p_name in enumerate(params):
+            if not re.match(r"^[A-Za-z_$][\w$]*$", p_name):
+                continue
+            if re.search(rf"\.\s*(?:innerHTML|outerHTML)\s*=\s*[^;]*\b{re.escape(p_name)}\b", body):
+                wrappers[(mod_stem, fn_name)] = {
+                    "sink_type": "xss_sink",
+                    "param_index": p_idx,
+                    "param_name": p_name,
+                    "def_file": relative_path,
+                    "def_line": def_line,
+                    "func_name": fn_name,
+                }
+                break
+            if re.search(rf"\.\s*(?:query|execute)\s*\(\s*[^)]*\b{re.escape(p_name)}\b", body):
+                wrappers[(mod_stem, fn_name)] = {
+                    "sink_type": "sql_sink",
+                    "param_index": p_idx,
+                    "param_name": p_name,
+                    "def_file": relative_path,
+                    "def_line": def_line,
+                    "func_name": fn_name,
+                }
+                break
+            if re.search(rf"\bexec(?:Sync)?\s*\(\s*[^)]*\b{re.escape(p_name)}\b", body):
+                wrappers[(mod_stem, fn_name)] = {
+                    "sink_type": "cmd_sink",
+                    "param_index": p_idx,
+                    "param_name": p_name,
+                    "def_file": relative_path,
+                    "def_line": def_line,
+                    "func_name": fn_name,
+                }
+                break
+    return wrappers
+
+
+def _cross_file_python_findings(relative_path: str, content: str, py_wrappers: dict[tuple[str, str], dict]) -> list[dict]:
+    """Pass 2 (Python): Flag callers passing dynamic/tainted arguments into imported sink wrappers."""
+    findings = []
+    if not py_wrappers:
+        return findings
+    try:
+        tree = ast.parse(content, filename=relative_path)
+    except SyntaxError:
+        return findings
+
+    lines = content.splitlines()
+    imported_funcs: dict[str, dict] = {}
+    imported_modules: dict[str, str] = {}
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            mod_stem = node.module.split(".")[-1]
+            for alias in node.names:
+                key = (mod_stem, alias.name)
+                if key in py_wrappers and py_wrappers[key]["def_file"] != relative_path:
+                    imported_funcs[alias.asname or alias.name] = py_wrappers[key]
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_stem = alias.name.split(".")[-1]
+                imported_modules[alias.asname or alias.name] = mod_stem
+
+    if not imported_funcs and not imported_modules:
+        return findings
+
+    # Build simple module-level & function-level taint lookup
+    tainted_vars: dict[str, tuple[int, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            is_dyn, _ = _is_dynamic_expr(node.value, tainted_vars)
+            val_txt = _snippet_for_node(lines, node.value)
+            if is_dyn or USER_SOURCE_PATTERN.search(val_txt):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        tainted_vars[target.id] = (getattr(node, "lineno", 1), "dynamic_input")
+
+    seen_lines: set[tuple[int, str]] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cname = _call_name(node.func)
+        wrapper = imported_funcs.get(cname)
+        if wrapper is None and "." in cname:
+            mod_alias, fn_name = cname.split(".", 1)
+            mod_stem = imported_modules.get(mod_alias)
+            if mod_stem:
+                cand = py_wrappers.get((mod_stem, fn_name))
+                if cand and cand["def_file"] != relative_path:
+                    wrapper = cand
+        if wrapper is None:
+            continue
+
+        p_idx = wrapper["param_index"]
+        if p_idx >= len(node.args):
+            continue
+        arg_node = node.args[p_idx]
+        is_dyn, origin = _is_dynamic_expr(arg_node, tainted_vars)
+        if not is_dyn:
+            continue
+
+        meta = XFILE_RULE_META[wrapper["sink_type"]]
+        lineno = getattr(node, "lineno", 1)
+        if (lineno, meta["rule_id"]) in seen_lines:
+            continue
+        seen_lines.add((lineno, meta["rule_id"]))
+        trace = (
+            f"{relative_path}:{lineno} ({cname}) -> {wrapper['def_file']}:{wrapper['def_line']} "
+            f"(param '{wrapper['param_name']}' reaches {wrapper['sink_type']})"
+        )
+        if origin:
+            trace = f"{origin} | " + trace
+        findings.append({
+            "rule_id": meta["rule_id"],
+            "cwe": meta["cwe"],
+            "title": meta["title"],
+            "severity": meta["severity"],
+            "confidence": meta["confidence"],
+            "file": relative_path,
+            "line": lineno,
+            "evidence": _snippet_for_node(lines, node),
+            "remediation": meta["remediation"],
+            "taint_trace": trace,
+            "related_location": {"file": wrapper["def_file"], "line": wrapper["def_line"]},
+        })
+    return findings
+
+
+def _cross_file_js_findings(relative_path: str, content: str, js_wrappers: dict[tuple[str, str], dict]) -> list[dict]:
+    """Pass 2 (JS/TS): Flag callers importing JS sink wrappers and passing dynamic/tainted expressions."""
+    findings = []
+    if not js_wrappers:
+        return findings
+
+    lines = content.splitlines()
+    imported_funcs: dict[str, dict] = {}
+
+    # Match: const { fn } = require('./helper')  OR  import { fn } from './helper'
+    imp_pat = re.compile(
+        r"(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)"
+        r"|import\s*\{\s*([^}]+)\s*\}\s*from\s*['\"]([^'\"]+)['\"]"
+    )
+    for m in imp_pat.finditer(content):
+        names_raw = m.group(1) or m.group(3) or ""
+        mod_path = m.group(2) or m.group(4) or ""
+        mod_stem = PurePosixPath(mod_path).stem
+        for part in names_raw.split(","):
+            fn_name = part.strip().split(" as ")[0].strip()
+            local_name = part.strip().split(" as ")[-1].strip()
+            key = (mod_stem, fn_name)
+            if key in js_wrappers and js_wrappers[key]["def_file"] != relative_path:
+                imported_funcs[local_name] = js_wrappers[key]
+
+    if not imported_funcs:
+        return findings
+
+    # Track tainted JS vars in caller
+    tainted_vars: dict[str, int] = {}
+    assign_pat = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.+)")
+    for lineno, line in enumerate(lines, start=1):
+        am = assign_pat.search(line)
+        if am:
+            rhs = am.group(2)
+            if "${" in rhs or "+" in rhs or USER_SOURCE_PATTERN.search(rhs):
+                tainted_vars[am.group(1)] = lineno
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        for local_name, wrapper in imported_funcs.items():
+            call_m = re.search(rf"\b{re.escape(local_name)}\s*\(([^)]+)\)", line)
+            if not call_m:
+                continue
+            args = [a.strip() for a in call_m.group(1).split(",")]
+            if wrapper["param_index"] >= len(args):
+                continue
+            arg_expr = args[wrapper["param_index"]]
+            is_tainted = (
+                "${" in arg_expr
+                or "+" in arg_expr
+                or bool(USER_SOURCE_PATTERN.search(arg_expr))
+                or any(re.search(rf"\b{re.escape(v)}\b", arg_expr) for v in tainted_vars)
             )
-
-    @staticmethod
-    def _call_name(func_node) -> str:
-        if isinstance(func_node, ast.Name):
-            return func_node.id
-        if isinstance(func_node, ast.Attribute):
-            parts = []
-            curr = func_node
-            while isinstance(curr, ast.Attribute):
-                parts.append(curr.attr)
-                curr = curr.value
-            if isinstance(curr, ast.Name):
-                parts.append(curr.id)
-            return ".".join(reversed(parts))
-        return ""
-
-    @staticmethod
-    def _is_dynamic_sql_expr(expr_node) -> bool:
-        if isinstance(expr_node, ast.JoinedStr):
-            return True
-        if isinstance(expr_node, ast.BinOp) and isinstance(expr_node.op, (ast.Add, ast.Mod)):
-            return True
-        if isinstance(expr_node, ast.Call) and isinstance(expr_node.func, ast.Attribute) and expr_node.func.attr == "format":
-            return True
-        return False
+            if not is_tainted:
+                continue
+            meta = XFILE_RULE_META[wrapper["sink_type"]]
+            findings.append({
+                "rule_id": meta["rule_id"],
+                "cwe": meta["cwe"],
+                "title": meta["title"],
+                "severity": meta["severity"],
+                "confidence": meta["confidence"],
+                "file": relative_path,
+                "line": lineno,
+                "evidence": redact_line_secrets(stripped)[:240],
+                "remediation": meta["remediation"],
+                "taint_trace": (
+                    f"{relative_path}:{lineno} ({local_name}) -> {wrapper['def_file']}:{wrapper['def_line']} "
+                    f"(param '{wrapper['param_name']}' reaches {wrapper['sink_type']})"
+                ),
+                "related_location": {"file": wrapper["def_file"], "line": wrapper["def_line"]},
+            })
+    return findings
 
 
 def _iter_project_files(root: Path):
@@ -334,12 +757,12 @@ def _source_findings(relative_path: str, content: str):
     if extension == ".py":
         try:
             tree = ast.parse(content, filename=relative_path)
-            visitor = _PythonSecurityAstVisitor(lines)
+            visitor = _PythonSecurityAstVisitor(lines, relative_path)
             visitor.visit(tree)
             ast_parsed_cleanly = True
             for (lineno, rule_id), item in sorted(visitor.findings_by_line_rule.items()):
                 emitted_keys.add((lineno, rule_id))
-                yield {
+                out = {
                     "rule_id": item["rule_id"],
                     "cwe": item["cwe"],
                     "title": item["title"],
@@ -350,25 +773,89 @@ def _source_findings(relative_path: str, content: str):
                     "evidence": item["evidence"],
                     "remediation": item["remediation"],
                 }
+                if "taint_trace" in item:
+                    out["taint_trace"] = item["taint_trace"]
+                yield out
         except SyntaxError:
             ast_parsed_cleanly = False
 
-    js_file_has_rate_limit = extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} and any(
+    is_js = extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+    js_file_has_rate_limit = is_js and any(
         token in content for token in ("rateLimit", "express-rate-limit", "rateLimiter", "slowDown")
     )
     js_cp_aliases = set(
         re.findall(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['\"](?:node:)?child_process['\"]\s*\)", content)
-    ) if extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} else set()
+    ) if is_js else set()
+
+    # Multi-line JS variable taint tracking (SQLi & DOM XSS across multiple lines)
+    js_tainted_sql: dict[str, int] = {}
+    js_tainted_user: dict[str, int] = {}
+    if is_js:
+        js_assign_pat = re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(.+)")
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or _is_comment_line(extension, stripped):
+                continue
+            am = js_assign_pat.search(raw_line)
+            if am:
+                vname, rhs = am.group(1), am.group(2)
+                if SQL_KEYWORD_PATTERN.search(rhs) and ("${" in rhs or "+" in rhs):
+                    js_tainted_sql[vname] = idx
+                elif USER_SOURCE_PATTERN.search(rhs) or (
+                    ("+" in rhs or "${" in rhs) and any(re.search(rf"\b{re.escape(tv)}\b", rhs) for tv in js_tainted_user)
+                ):
+                    js_tainted_user[vname] = idx
 
     for line_number, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or _is_comment_line(extension, stripped):
             continue
+
+        # Multi-line JS tainted sink checks (e.g. db.query(sqlVar) or el.innerHTML = taintedHtml)
+        if is_js and js_tainted_sql and (line_number, "JS004") not in emitted_keys:
+            q_match = re.search(r"\.\s*(?:query|exec|execute)\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]", line)
+            if q_match and q_match.group(1) in js_tainted_sql:
+                vname = q_match.group(1)
+                origin_line = js_tainted_sql[vname]
+                rule = RULE_BY_ID["JS004"]
+                emitted_keys.add((line_number, "JS004"))
+                yield {
+                    "rule_id": "JS004",
+                    "cwe": rule["cwe"],
+                    "title": rule["title"],
+                    "severity": rule["severity"],
+                    "confidence": "high",
+                    "file": relative_path,
+                    "line": line_number,
+                    "evidence": redact_line_secrets(stripped)[:240],
+                    "remediation": rule["remediation"],
+                    "taint_trace": f"{relative_path}: tainted SQL variable '{vname}' assigned at line {origin_line} -> query() at line {line_number}",
+                }
+
+        # Multi-line JS call window (up to 3 lines) for multiline db.query(\n `SELECT ... ${id}`\n)
+        if is_js and (line_number, "JS004") not in emitted_keys and re.search(r"\.\s*(?:query|exec|execute)\s*\(\s*$", stripped):
+            window = " ".join(l.strip() for l in lines[line_number - 1 : min(len(lines), line_number + 3)])
+            if RULE_BY_ID["JS004"]["pattern"].search(window):
+                rule = RULE_BY_ID["JS004"]
+                emitted_keys.add((line_number, "JS004"))
+                yield {
+                    "rule_id": "JS004",
+                    "cwe": rule["cwe"],
+                    "title": rule["title"],
+                    "severity": rule["severity"],
+                    "confidence": "high",
+                    "file": relative_path,
+                    "line": line_number,
+                    "evidence": redact_line_secrets(window)[:240],
+                    "remediation": rule["remediation"],
+                    "taint_trace": f"{relative_path}: multi-line SQL query call spanning lines {line_number}-{min(len(lines), line_number + 2)}",
+                }
+
         for rule in RULES:
             if extension not in rule.get("extensions", SOURCE_SUFFIXES):
                 continue
             rule_id = rule["id"]
-            if ast_parsed_cleanly and rule_id in {"PY001", "PY002", "PY003", "PY004", "PY005"}:
+            if ast_parsed_cleanly and rule_id in {"PY001", "PY002", "PY003", "PY004", "PY005", "PY006"}:
                 continue
             if rule_id == "JS005" and js_file_has_rate_limit:
                 continue
@@ -379,14 +866,13 @@ def _source_findings(relative_path: str, content: str):
                 alias_pat = r"\b(?:" + "|".join(re.escape(a) for a in js_cp_aliases) + r")\s*\.\s*exec(?:Sync)?\s*\("
                 matched = bool(re.search(alias_pat, line))
             if matched:
-                evidence = stripped
                 if rule_id == "SEC001":
                     secret_match = rule["pattern"].search(line)
                     evidence = f"{secret_match.group(1)} = '[REDACTED]'"
                 else:
                     evidence = redact_line_secrets(stripped)
                 emitted_keys.add((line_number, rule_id))
-                yield {
+                out = {
                     "rule_id": rule_id,
                     "cwe": rule.get("cwe", "CWE-unknown"),
                     "title": rule["title"],
@@ -397,6 +883,12 @@ def _source_findings(relative_path: str, content: str):
                     "evidence": evidence[:240],
                     "remediation": rule["remediation"],
                 }
+                if rule_id == "JS003" and js_tainted_user:
+                    for vname, origin_line in js_tainted_user.items():
+                        if re.search(rf"\b{re.escape(vname)}\b", line):
+                            out["taint_trace"] = f"{relative_path}: tainted input '{vname}' assigned at line {origin_line} -> DOM sink at line {line_number}"
+                            break
+                yield out
 
 
 def _lifecycle_script_findings(relative_path: str, content: str):
@@ -496,37 +988,58 @@ def _inventory_dependencies(path: Path, content: str):
     return packages
 
 
+def _run_two_pass_analysis(project_name: str, loaded_files: list[tuple[str, str]], started: float) -> dict:
+    findings = []
+    dependencies = []
+    py_wrappers: dict[tuple[str, str], dict] = {}
+    js_wrappers: dict[tuple[str, str], dict] = {}
+
+    # Pass 1: Single-file AST/static/script findings + Cross-file sink wrapper indexing
+    for relative_path, content in loaded_files:
+        suffix = Path(relative_path).suffix.lower()
+        name = Path(relative_path).name
+        if suffix in SOURCE_SUFFIXES:
+            findings.extend(_source_findings(relative_path, content))
+            if suffix == ".py":
+                py_wrappers.update(_extract_python_sink_wrappers(relative_path, content))
+            elif suffix in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}:
+                js_wrappers.update(_extract_js_sink_wrappers(relative_path, content))
+        if name == "package.json":
+            findings.extend(_lifecycle_script_findings(relative_path, content))
+        if name in {"requirements.txt", "package.json"} | LOCKFILE_NAMES:
+            for dependency in _inventory_dependencies(Path(name), content):
+                dependency["manifest"] = relative_path
+                dependencies.append(dependency)
+
+    # Pass 2: Cross-file taint propagation across imported helper modules
+    if len(loaded_files) > 1:
+        for relative_path, content in loaded_files:
+            suffix = Path(relative_path).suffix.lower()
+            if suffix == ".py" and py_wrappers:
+                findings.extend(_cross_file_python_findings(relative_path, content, py_wrappers))
+            elif suffix in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} and js_wrappers:
+                findings.extend(_cross_file_js_findings(relative_path, content, js_wrappers))
+
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+    return _report(project_name, len(loaded_files), findings, _prefer_npm_lock_versions(dependencies), duration_ms)
+
+
 def scan_project(project: Path):
     started = time.perf_counter()
     root = project.resolve()
-    findings = []
-    dependencies = []
-    files_scanned = 0
+    loaded_files: list[tuple[str, str]] = []
     for path in _iter_project_files(root):
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        files_scanned += 1
-        relative_path = path.relative_to(root).as_posix()
-        if path.suffix.lower() in SOURCE_SUFFIXES:
-            findings.extend(_source_findings(relative_path, content))
-        if path.name == "package.json":
-            findings.extend(_lifecycle_script_findings(relative_path, content))
-        if path.name in {"requirements.txt", "package.json"} | LOCKFILE_NAMES:
-            for dependency in _inventory_dependencies(path, content):
-                dependency["manifest"] = relative_path
-                dependencies.append(dependency)
-
-    duration_ms = round((time.perf_counter() - started) * 1000, 2)
-    return _report(root.name, files_scanned, findings, _prefer_npm_lock_versions(dependencies), duration_ms)
+        loaded_files.append((path.relative_to(root).as_posix(), content))
+    return _run_two_pass_analysis(root.name, loaded_files, started)
 
 
 def scan_sources(project_name: str, files: list[dict]):
     started = time.perf_counter()
-    findings = []
-    dependencies = []
-    files_scanned = 0
+    loaded_files: list[tuple[str, str]] = []
     for item in files:
         relative_path = item.get("path")
         content = item.get("content")
@@ -542,18 +1055,8 @@ def scan_sources(project_name: str, files: list[dict]):
             continue
         if normalized.suffix.lower() not in SOURCE_SUFFIXES | {".json", ".txt"}:
             continue
-        files_scanned += 1
-        if normalized.suffix.lower() in SOURCE_SUFFIXES:
-            findings.extend(_source_findings(normalized.as_posix(), content))
-        if normalized.name == "package.json":
-            findings.extend(_lifecycle_script_findings(normalized.as_posix(), content))
-        if normalized.name in {"requirements.txt", "package.json"} | LOCKFILE_NAMES:
-            for dependency in _inventory_dependencies(Path(normalized.name), content):
-                dependency["manifest"] = normalized.as_posix()
-                dependencies.append(dependency)
-
-    duration_ms = round((time.perf_counter() - started) * 1000, 2)
-    return _report(project_name, files_scanned, findings, _prefer_npm_lock_versions(dependencies), duration_ms)
+        loaded_files.append((normalized.as_posix(), content))
+    return _run_two_pass_analysis(project_name, loaded_files, started)
 
 
 def _prefer_npm_lock_versions(dependencies):
@@ -578,7 +1081,7 @@ def _prefer_npm_lock_versions(dependencies):
 
 def _report(project_name: str, files_scanned: int, findings: list, dependencies: list, scan_duration_ms: float = 0.0):
     return {
-        "scanner_version": "0.2.0",
+        "scanner_version": "0.3.0",
         "project": project_name,
         "files_scanned": files_scanned,
         "scan_duration_ms": scan_duration_ms,

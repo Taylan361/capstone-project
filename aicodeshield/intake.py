@@ -304,7 +304,7 @@ def inspect_website_passive(target_url: str, authorized: bool = False, allowed_h
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 
     return {
-        "scanner_version": "0.2.0",
+        "scanner_version": "0.3.0",
         "project": validated_host,
         "intake_mode": "passive_website_inspection",
         "files_scanned": 1,
@@ -378,13 +378,13 @@ def evaluate_passive_web_response(
         findings.append({
             "rule_id": "WEB004",
             "cwe": "CWE-770",
-            "title": "No passive HTTP rate-limiting headers advertised",
-            "severity": "low",
+            "title": "Informational: Rate-limiting headers not advertised in passive response",
+            "severity": "info",
             "confidence": "low",
             "file": target_url,
             "line": 1,
-            "evidence": "Response headers do not include RateLimit-Limit or X-RateLimit-Limit indicators",
-            "remediation": "Enforce endpoint rate limiting (e.g. 60 req/min per IP) and expose standard RateLimit-* headers.",
+            "evidence": "Response headers omit RateLimit-Limit / X-RateLimit-Limit (informational observation only; does not prove absence of server or WAF rate limiting)",
+            "remediation": "Confirm rate-limiting enforcement in application middleware or reverse-proxy/WAF configuration; absence of public headers alone is not proof of a vulnerability.",
         })
 
     for cookie in set_cookies or []:
