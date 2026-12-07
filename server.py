@@ -5,6 +5,7 @@ from pathlib import Path
 from aicodeshield.ai_remediation import configuration as ai_configuration, explain_findings
 from aicodeshield.dependency_check import check_dependencies
 from aicodeshield.intake import fetch_github_repository, inspect_website_passive
+from aicodeshield.sarif_export import build_sarif_report
 from aicodeshield.scanner import scan_sources
 
 
@@ -38,7 +39,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/health":
-            self._json_response(200, {"status": "ok", "scanner_version": "0.2.0"})
+            self._json_response(200, {"status": "ok", "scanner_version": "0.3.0"})
             return
         if self.path == "/api/ai/status":
             self._json_response(200, ai_configuration())
@@ -52,7 +53,8 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        if self.path not in {"/api/scan", "/api/scan/github", "/api/scan/website", "/api/ai/remediate"}:
+        allowed_routes = {"/api/scan", "/api/scan/github", "/api/scan/website", "/api/ai/remediate", "/api/export/sarif"}
+        if self.path not in allowed_routes:
             self._json_response(404, {"error": "API route not found"})
             return
         try:
@@ -67,6 +69,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._json_response(400, {"error": "Request body must be valid JSON"})
+            return
+
+        if self.path == "/api/export/sarif":
+            if not isinstance(payload, dict) or not isinstance(payload.get("findings"), list):
+                self._json_response(400, {"error": "Expected a scan report object containing findings"})
+                return
+            sarif_doc = build_sarif_report(payload)
+            self._json_response(200, sarif_doc)
             return
 
         if self.path == "/api/ai/remediate":
@@ -155,7 +165,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     address = ("127.0.0.1", 8765)
     server = ThreadingHTTPServer(address, DashboardHandler)
-    print("AICodeShield is available at http://127.0.0.1:8765")
+    print("AICodeShield v0.3 is available at http://127.0.0.1:8765")
     print("The scanner listens only on this computer.")
     try:
         server.serve_forever()
