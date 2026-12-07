@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 const SOURCE_SUFFIXES = new Set(['.py', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.html', '.htm', '.json', '.txt']);
-const SKIP_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.mypy_cache', '.pytest_cache']);
+const SKIP_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.mypy_cache', '.pytest_cache', 'dist', 'build']);
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_LOCKFILE_BYTES = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 11 * 1024 * 1024;
@@ -40,13 +40,14 @@ function fileIsSupported(file) {
 
 function categoryForFinding(finding) {
   const rule = finding.rule_id || '';
+  if (rule.startsWith('XFILE')) return 'Cross-File Taint Propagation';
   if (rule === 'PY005' || rule === 'JS003' || rule === 'WEB006') return 'Cross-Site Scripting (XSS)';
   if (rule === 'PY001' || rule === 'PY002' || rule === 'PY003' || rule === 'PY004' || rule === 'JS001' || rule === 'JS002' || rule === 'JS004') {
     return 'Code & SQL / Command Injection';
   }
-  if (rule === 'SEC001') return 'Hardcoded Secrets & Keys';
-  if (rule === 'PKG001' || rule === 'PKG002') return 'Supply-Chain & Lifecycle Scripts';
-  return 'Rate-Limiting & Security Headers';
+  if (rule.startsWith('SEC')) return 'Hardcoded Secrets & Credentials';
+  if (rule.startsWith('PKG')) return 'Supply-Chain & Lifecycle Scripts';
+  return 'Rate-Limiting & HTTP Security Headers';
 }
 
 function App() {
@@ -89,11 +90,17 @@ function App() {
     all: findings.length,
     high: findings.filter((finding) => finding.severity === 'high').length,
     medium: findings.filter((finding) => finding.severity === 'medium').length,
-    low: findings.filter((finding) => finding.severity === 'low').length,
+    low: findings.filter((finding) => finding.severity === 'low' || finding.severity === 'info').length,
   }), [findings]);
 
   const filteredFindings = useMemo(
-    () => (filter === 'all' ? findings : findings.filter((finding) => finding.severity === filter)),
+    () => (
+      filter === 'all'
+        ? findings
+        : filter === 'low'
+          ? findings.filter((finding) => finding.severity === 'low' || finding.severity === 'info')
+          : findings.filter((finding) => finding.severity === filter)
+    ),
     [findings, filter]
   );
 
@@ -253,7 +260,6 @@ function App() {
       setAiReviews(findingMap);
       setAiDependencyReviews(Object.fromEntries((payload.reviews || []).filter((review) => review.item_type === 'dependency').map((review) => [review.item_index, review])));
       setAiTelemetry(payload.telemetry || null);
-      // Automatically expand the first finding so the user sees the Red/Green diff immediately
       if (Object.keys(findingMap).length > 0) {
         const firstKey = Object.keys(findingMap)[0];
         setExpandedFindings((prev) => ({ ...prev, [firstKey]: true }));
@@ -272,7 +278,7 @@ function App() {
     setTimeout(() => setCopiedIndex(null), 1800);
   }
 
-  function downloadReport() {
+  function downloadJsonReport() {
     if (!report) return;
     const exportPayload = {
       ...report,
@@ -289,6 +295,29 @@ function App() {
     URL.revokeObjectURL(url);
   }
 
+  async function downloadSarifReport() {
+    if (!report) return;
+    setError('');
+    try {
+      const response = await fetch('/api/export/sarif', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(report),
+      });
+      const sarifDoc = await response.json();
+      if (!response.ok) throw new Error(sarifDoc.error || 'Could not generate SARIF 2.1.0 report.');
+      const blob = new Blob([JSON.stringify(sarifDoc, null, 2)], { type: 'application/sarif+json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${(report.project || 'aicodeshield').replace(/[^a-zA-Z0-9_-]/g, '_')}.sarif.json`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (sarifError) {
+      setError(sarifError.message || 'SARIF export failed.');
+    }
+  }
+
   function navigate(label, target) {
     setActiveNav(label);
     document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -299,28 +328,28 @@ function App() {
       <aside className="sidebar">
         <div className="brand-lockup">
           <div className="brand-mark"><Icon name="shield" size={23} /></div>
-          <div><div className="brand-name">AICodeShield</div><div className="brand-caption">SECURITY PLATFORM</div></div>
+          <div><div className="brand-name">AICodeShield</div><div className="brand-caption">SECURITY PLATFORM v0.3</div></div>
         </div>
-        <div className="nav-label">MENÜ</div>
+        <div className="nav-label">WORKSPACE</div>
         <nav className="main-nav" aria-label="Main navigation">
-          <button className={`nav-item ${activeNav === 'Overview' ? 'active' : ''}`} onClick={() => navigate('Overview', 'overview')}><Icon name="grid" />Genel Bakış</button>
-          <button className={`nav-item ${activeNav === 'Project scan' ? 'active' : ''}`} onClick={() => { setActiveNav('Project scan'); fileInput.current?.click(); }}><Icon name="scan" />Klasör Seç &amp; Tara</button>
-          <button className={`nav-item ${activeNav === 'Findings' ? 'active' : ''}`} onClick={() => navigate('Findings', 'findings')}><Icon name="report" />Güvenlik Bulguları <span className="nav-count">{findings.length}</span></button>
-          <button className={`nav-item ${activeNav === 'Dependencies' ? 'active' : ''}`} onClick={() => navigate('Dependencies', 'dependencies')}><Icon name="folder" />Kütüphaneler (CVE) <span className="nav-count">{dependencies.length}</span></button>
+          <button className={`nav-item ${activeNav === 'Overview' ? 'active' : ''}`} onClick={() => navigate('Overview', 'overview')}><Icon name="grid" />Overview</button>
+          <button className={`nav-item ${activeNav === 'Project scan' ? 'active' : ''}`} onClick={() => { setActiveNav('Project scan'); fileInput.current?.click(); }}><Icon name="scan" />Select &amp; Scan Folder</button>
+          <button className={`nav-item ${activeNav === 'Findings' ? 'active' : ''}`} onClick={() => navigate('Findings', 'findings')}><Icon name="report" />Security Findings <span className="nav-count">{findings.length}</span></button>
+          <button className={`nav-item ${activeNav === 'Dependencies' ? 'active' : ''}`} onClick={() => navigate('Dependencies', 'dependencies')}><Icon name="folder" />Dependencies (CVE) <span className="nav-count">{dependencies.length}</span></button>
         </nav>
         <div className="sidebar-bottom">
           <div className="local-card">
             <div className="local-card-icon"><Icon name="lock" size={17} /></div>
             <div>
-              <strong>Güvenli &amp; Salt-Okunur</strong>
-              <p>Kodlar çalıştırılmaz; gizli anahtarlar ([REDACTED]) maskelenir.</p>
+              <strong>Read-Only &amp; Verified</strong>
+              <p>Zero target code execution; 4-gate patch regression &amp; SARIF 2.1.0 CI export.</p>
             </div>
           </div>
           <div className="profile-row">
             <div className="avatar">TC</div>
             <div className="profile-text">
               <strong>Taylan Alp Çakı</strong>
-              <span>SE 401 Capstone · v0.2</span>
+              <span>SE 401 Capstone · v0.3</span>
             </div>
             <span className="profile-dot" />
           </div>
@@ -331,43 +360,46 @@ function App() {
         <header className="topbar">
           <div className="breadcrumb">
             Workspace <Icon name="chevronRight" size={14} />
-            <span>{report?.project || 'Tarama Bekleniyor'}</span>
+            <span>{report?.project || 'Ready to Scan'}</span>
           </div>
           <div className="topbar-right">
-            <span className="privacy-pill"><span className="privacy-dot" />AST + OSV.DEV + AI AUTO-FIX</span>
+            <span className="privacy-pill"><span className="privacy-dot" />AST TAINT + OSV + SARIF 2.1.0</span>
             {report && (
-              <button className="button button-secondary btn-sm" onClick={downloadReport}>
-                <Icon name="report" size={14} /> JSON İndir
-              </button>
+              <>
+                <button className="button button-secondary btn-sm" onClick={downloadJsonReport}>
+                  <Icon name="report" size={14} /> Export JSON
+                </button>
+                <button className="button button-primary btn-sm" onClick={downloadSarifReport}>
+                  <Icon name="report" size={14} /> Export SARIF 2.1.0
+                </button>
+              </>
             )}
           </div>
         </header>
 
         <div className="page-wrap">
-          {/* ÜST KONTROL PANELİ: 2 NET VE DÜZENLİ KART */}
           <section className="control-dock">
-            {/* SOL KART: TARAMA HEDEFİ SEÇİMİ */}
             <div className="dock-card">
               <div className="dock-header">
                 <div>
-                  <span className="dock-kicker">ADIM 1 · TARAMA HEDEFİ</span>
-                  <h2>Proje veya Site Analizi Başlat</h2>
+                  <span className="dock-kicker">STEP 1 · SCAN TARGET INTAKE</span>
+                  <h2>Start Repository or Website Analysis</h2>
                 </div>
-                <label className="osv-toggle" title="Paket sürümlerini npm, PyPI ve Google OSV.dev üzerinde sorgular">
+                <label className="osv-toggle" title="Queries npm, PyPI, and Google OSV.dev for pinned package CVEs">
                   <input type="checkbox" checked={onlineLookup} onChange={(e) => setOnlineLookup(e.target.checked)} />
-                  <span>OSV.dev CVE Kontrolü {onlineLookup ? 'Açık' : 'Kapalı'}</span>
+                  <span>OSV.dev CVE Lookup: {onlineLookup ? 'ON' : 'OFF'}</span>
                 </label>
               </div>
 
               <div className="intake-tabs" role="tablist">
                 <button type="button" className={`intake-tab ${intakeTab === 'folder' ? 'active' : ''}`} onClick={() => setIntakeTab('folder')}>
-                  <Icon name="folder" size={15} /> Klasör Yükle
+                  <Icon name="folder" size={15} /> Local Folder
                 </button>
                 <button type="button" className={`intake-tab ${intakeTab === 'github' ? 'active' : ''}`} onClick={() => setIntakeTab('github')}>
                   <Icon name="git" size={15} /> GitHub Repo URL
                 </button>
                 <button type="button" className={`intake-tab ${intakeTab === 'website' ? 'active' : ''}`} onClick={() => setIntakeTab('website')}>
-                  <Icon name="globe" size={15} /> Website URL (Pasif)
+                  <Icon name="globe" size={15} /> Website URL (Passive)
                 </button>
               </div>
 
@@ -375,12 +407,12 @@ function App() {
                 {intakeTab === 'folder' && (
                   <div className="folder-action-row">
                     <div className="folder-desc">
-                      <strong>Yerel Proje Klasörü Tara</strong>
-                      <span>Python, JS/TS, HTML ve `package.json` / `requirements.txt` dosyalarını inceler.</span>
+                      <strong>Analyze Local Project Directory</strong>
+                      <span>Runs multi-line Python AST &amp; cross-file taint checks on Python, JS/TS, HTML, and manifests.</span>
                     </div>
                     <button className="button button-primary" onClick={() => fileInput.current?.click()} disabled={loading}>
                       {loading ? <span className="spinner" /> : <Icon name="scan" size={16} />}
-                      {loading ? 'Taranıyor…' : 'Klasör Seç ve Tara'}
+                      {loading ? 'Scanning…' : 'Select & Scan Folder'}
                     </button>
                     <input ref={fileInput} className="visually-hidden" type="file" webkitdirectory="" directory="" multiple onChange={scanSelectedFolder} aria-label="Choose a project folder" />
                   </div>
@@ -388,49 +420,48 @@ function App() {
 
                 {intakeTab === 'github' && (
                   <form className="intake-form" onSubmit={scanGithubRepo}>
-                    <input className="intake-input" type="url" placeholder="https://github.com/kullanici/proje" value={githubUrl} onChange={(e) => setGithubUrl(e.target.value)} required />
+                    <input className="intake-input" type="url" placeholder="https://github.com/owner/repository" value={githubUrl} onChange={(e) => setGithubUrl(e.target.value)} required />
                     <button className="button button-primary" type="submit" disabled={loading || !githubUrl.trim()}>
-                      {loading ? 'İndiriliyor…' : 'GitHub Reposunu Tara'}
+                      {loading ? 'Fetching…' : 'Scan GitHub Repo'}
                     </button>
-                    <small className="intake-hint">SSRF ve Zip-Slip korumalı; arşiv bellekte açılır, hiçbir script çalıştırılmaz.</small>
+                    <small className="intake-hint">SSRF &amp; Zip-Slip guarded; archive extracted in memory (&lt;=15 MiB) with zero script execution.</small>
                   </form>
                 )}
 
                 {intakeTab === 'website' && (
                   <form className="intake-form" onSubmit={scanWebsitePassive}>
-                    <input className="intake-input" type="url" placeholder="https://ornek-site.com" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
+                    <input className="intake-input" type="url" placeholder="https://authorized-target.example" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
                     <button className="button button-primary" type="submit" disabled={loading || !websiteUrl.trim() || !websiteAuthorized}>
-                      {loading ? 'Kontrol Ediliyor…' : 'Pasif Kontrol Başlat'}
+                      {loading ? 'Checking…' : 'Run Passive Check'}
                     </button>
                     <label className="auth-check">
                       <input type="checkbox" checked={websiteAuthorized} onChange={(e) => setWebsiteAuthorized(e.target.checked)} />
-                      <span>Bu hedefi denetlemek için yetkim olduğunu onaylıyorum (Sadece tekil GET başlık kontrolü yapılır).</span>
+                      <span>I confirm explicit authorization to inspect this host (Passive single-GET only; missing rate-limit headers are informational).</span>
                     </label>
                   </form>
                 )}
               </div>
             </div>
 
-            {/* SAĞ KART: DEEPSEEK AI ÇÖZÜM VE DIFF MOTORU */}
             <div className="dock-card ai-dock-card">
               <div className="dock-header">
                 <div>
-                  <span className="dock-kicker">ADIM 2 · YAPAY ZEKA YAMA MOTORU</span>
-                  <h2>DeepSeek Kırmızı / Yeşil Kod Yaması</h2>
+                  <span className="dock-kicker">STEP 2 · 4-GATE AI CANDIDATE PATCH ENGINE</span>
+                  <h2>DeepSeek Red / Green Code Diffs</h2>
                 </div>
                 <span className={`ai-badge ${aiStatus.configured ? 'ai-ready' : ''}`}>
-                  {aiStatus.configured ? `Model: ${aiStatus.api_model || aiStatus.model}` : 'API Anahtarı Yok'}
+                  {aiStatus.configured ? `Model: ${aiStatus.api_model || aiStatus.model}` : 'API Key Missing'}
                 </span>
               </div>
 
               <p className="ai-dock-desc">
-                Tespit edilen güvenlik açıkları için <strong>Kırmızı (Zafiyetli Kod)</strong> ve <strong>Yeşil (Güvenli Kod Önerisi)</strong> karşılaştırması üretir. Üretilen her kod otomatik <em>Syntax Check</em> ve <em>Security Re-Scan</em> kontrolünden geçer.
+                Generates <strong>Red (Vulnerable)</strong> vs. <strong>Green (Untrusted Candidate Fix)</strong> diffs. Every candidate patch must pass <em>Syntax Check</em>, <em>Security Re-Scan</em>, <em>Automated Regression Test</em>, and <em>Human Approval</em>.
               </p>
 
               <div className="ai-dock-Footer">
                 <label className="ai-consent">
                   <input type="checkbox" checked={aiConsent} onChange={(e) => setAiConsent(e.target.checked)} />
-                  <span>Maskelenmiş (`[REDACTED]`) bulguların DeepSeek API&apos;ye gönderilmesini onaylıyorum</span>
+                  <span>I consent to sending secret-masked (`[REDACTED]`) findings to DeepSeek API</span>
                 </label>
                 <button
                   className="button button-primary ai-trigger-btn"
@@ -438,15 +469,15 @@ function App() {
                   disabled={!report || (!findings.length && !advisoryCount) || !aiConsent || !aiStatus.configured || aiLoading}
                 >
                   <Icon name="spark" size={16} />
-                  {aiLoading ? 'AI Yamaları Hazırlanıyor…' : Object.keys(aiReviews).length ? 'AI Çözümlerini Yenile' : 'AI Çözüm ve Kod Yaması Üret'}
+                  {aiLoading ? 'Validating Patches…' : Object.keys(aiReviews).length ? 'Refresh AI Patches' : 'Generate & Verify AI Patches'}
                 </button>
               </div>
 
               {aiTelemetry && (
                 <div className="telemetry-strip">
-                  <span>Süre: <strong>{aiTelemetry.latency_ms} ms</strong></span>
-                  <span>Token: <strong>{aiTelemetry.total_tokens}</strong> ({aiTelemetry.prompt_tokens} in / {aiTelemetry.completion_tokens} out)</span>
-                  <span>Maliyet: <strong>${aiTelemetry.estimated_cost_usd}</strong></span>
+                  <span>Latency: <strong>{aiTelemetry.latency_ms} ms</strong></span>
+                  <span>Tokens: <strong>{aiTelemetry.total_tokens}</strong> ({aiTelemetry.prompt_tokens} in / {aiTelemetry.completion_tokens} out)</span>
+                  <span>Est. Cost: <strong>${aiTelemetry.estimated_cost_usd} USD</strong></span>
                 </div>
               )}
             </div>
@@ -459,46 +490,44 @@ function App() {
             </div>
           )}
 
-          {/* ÖZET METRİK KARTLARI */}
           <section className="metrics-grid" aria-label="Scan summary">
             <article className="metric-card metric-total">
-              <div className="metric-top"><span>TOPLAM BULGU</span><span className="metric-icon"><Icon name="report" /></span></div>
+              <div className="metric-top"><span>TOTAL FINDINGS</span><span className="metric-icon"><Icon name="report" /></span></div>
               <div className="metric-value">{report ? counts.all : '—'}</div>
-              <div className="metric-foot">{report ? `${report.files_scanned} dosya tarandı (${report.scan_duration_ms ?? 0} ms)` : 'Henüz tarama yapılmadı'}</div>
+              <div className="metric-foot">{report ? `${report.files_scanned} files scanned (${report.scan_duration_ms ?? 0} ms)` : 'Run a scan to view metrics'}</div>
             </article>
             <article className="metric-card">
-              <div className="metric-top"><span>YÜKSEK RİSK (HIGH)</span><span className="metric-signal signal-high" /></div>
+              <div className="metric-top"><span>HIGH SEVERITY</span><span className="metric-signal signal-high" /></div>
               <div className="metric-value">{report ? counts.high : '—'}</div>
-              <div className="metric-foot">Öncelikli düzeltilmeli</div>
+              <div className="metric-foot">Immediate remediation priority</div>
             </article>
             <article className="metric-card">
-              <div className="metric-top"><span>ORTA RİSK (MEDIUM)</span><span className="metric-signal signal-medium" /></div>
+              <div className="metric-top"><span>MEDIUM SEVERITY</span><span className="metric-signal signal-medium" /></div>
               <div className="metric-value">{report ? counts.medium : '—'}</div>
-              <div className="metric-foot">Savunma derinliği</div>
+              <div className="metric-foot">Defense-in-depth hardening</div>
             </article>
             <article className="metric-card">
-              <div className="metric-top"><span>PAKET &amp; CVE (OSV)</span><span className="metric-icon"><Icon name="folder" /></span></div>
+              <div className="metric-top"><span>PACKAGES &amp; CVE (OSV)</span><span className="metric-icon"><Icon name="folder" /></span></div>
               <div className="metric-value">{report ? dependencies.length : '—'}</div>
-              <div className="metric-foot">{report?.online_lookup ? `${advisoryCount} bilinen CVE/GHSA açığı` : 'Sadece envanter listelendi'}</div>
+              <div className="metric-foot">{report?.online_lookup ? `${advisoryCount} known OSV advisories` : 'Offline manifest inventory'}</div>
             </article>
           </section>
 
-          {/* ANA İÇERİK: SOLDA GRUPLU VE AÇILIR/KAPANIR BULGULAR, SAĞDA KÜTÜPHANELER */}
           <section className="content-grid">
             <article className="panel findings-panel" id="findings">
               <div className="panel-heading">
                 <div>
-                  <div className="panel-kicker">GÜVENLİK RAPORU</div>
-                  <h2>Tespit Edilen Güvenlik Açıkları</h2>
-                  <p>Başlığa tıklayarak kod detayını ve Kırmızı/Yeşil AI yamasını açıp kapatabilirsiniz.</p>
+                  <div className="panel-kicker">ANALYSIS REPORT</div>
+                  <h2>Detected Security Findings</h2>
+                  <p>Click any finding headline to expand source evidence, taint trace, and 4-gate verified Red/Green AI diffs.</p>
                 </div>
                 {report && findings.length > 0 && (
                   <div className="heading-controls">
                     <button type="button" className={`chip-toggle ${groupByCategory ? 'active' : ''}`} onClick={() => setGroupByCategory(!groupByCategory)}>
-                      {groupByCategory ? 'Kategoriye Göre Gruplu' : 'Düz Liste'}
+                      {groupByCategory ? 'Grouped by Category' : 'Flat List'}
                     </button>
                     <button type="button" className="chip-toggle" onClick={toggleAllFindings}>
-                      {Object.values(expandedFindings).some(Boolean) ? 'Tümünü Daralt' : 'Tümünü Aç'}
+                      {Object.values(expandedFindings).some(Boolean) ? 'Collapse All' : 'Expand All'}
                     </button>
                   </div>
                 )}
@@ -508,10 +537,10 @@ function App() {
                 <>
                   <div className="filter-row" role="group" aria-label="Filter findings by severity">
                     {[
-                      ['all', 'Tümü', counts.all],
-                      ['high', 'Yüksek (High)', counts.high],
-                      ['medium', 'Orta (Medium)', counts.medium],
-                      ['low', 'Düşük (Low)', counts.low],
+                      ['all', 'All', counts.all],
+                      ['high', 'High', counts.high],
+                      ['medium', 'Medium', counts.medium],
+                      ['low', 'Low / Info', counts.low],
                     ].map(([value, label, count]) => (
                       <button key={value} className={`filter-chip ${filter === value ? 'selected' : ''}`} onClick={() => setFilter(value)}>
                         {label}<span>{count}</span>
@@ -525,7 +554,7 @@ function App() {
                         <div className="finding-group" key={groupName}>
                           <div className="group-header">
                             <strong>{groupName}</strong>
-                            <span className="group-count">{groupItems.length} bulgu</span>
+                            <span className="group-count">{groupItems.length} {groupItems.length === 1 ? 'finding' : 'findings'}</span>
                           </div>
 
                           <div className="finding-list">
@@ -537,7 +566,6 @@ function App() {
 
                               return (
                                 <article className={`finding-card ${isExpanded ? 'is-open' : ''}`} key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}>
-                                  {/* SADE BAŞLIK SATIRI (COLLAPSED VIEW) */}
                                   <button type="button" className="finding-summary-bar" onClick={() => toggleFinding(findingIndex)}>
                                     <span className={`severity-pill label-${finding.severity}`}>{finding.severity}</span>
                                     <div className="summary-title-wrap">
@@ -547,27 +575,33 @@ function App() {
                                         <span>·</span>
                                         <span>{finding.rule_id}</span>
                                         {finding.cwe && <><span>·</span><code>{finding.cwe}</code></>}
+                                        {finding.taint_trace && <span className="taint-chip">Multi-Line / Cross-File Trace</span>}
                                       </span>
                                     </div>
                                     <div className="summary-right">
-                                      {aiReview && <span className="ai-ready-pill">AI Yaması Hazır</span>}
-                                      <span className="expand-label">{isExpanded ? 'Gizle' : 'Detay'}</span>
+                                      {aiReview && <span className="ai-ready-pill">AI Diff Ready</span>}
+                                      <span className="expand-label">{isExpanded ? 'Hide' : 'Details'}</span>
                                       <span className={`chevron-icon ${isExpanded ? 'rotated' : ''}`}>
                                         <Icon name="chevronDown" size={16} />
                                       </span>
                                     </div>
                                   </button>
 
-                                  {/* AÇILIR DETAY ALANI (EXPANDED VIEW) */}
                                   {isExpanded && (
                                     <div className="finding-details-body">
+                                      {finding.taint_trace && (
+                                        <div className="taint-trace-banner">
+                                          <strong>TAINT PROPAGATION TRACE:</strong> <code>{finding.taint_trace}</code>
+                                        </div>
+                                      )}
+
                                       <div className="detail-grid">
                                         <div className="detail-box">
-                                          <span className="detail-label">TESPİT EDİLEN KOD SATIRI ({finding.file}:{finding.line})</span>
+                                          <span className="detail-label">DETECTED SOURCE EVIDENCE ({finding.file}:{finding.line})</span>
                                           <div className="finding-evidence">{finding.evidence}</div>
                                         </div>
                                         <div className="detail-box">
-                                          <span className="detail-label">HIZLI ÇÖZÜM ÖNERİSİ ({finding.confidence} güven)</span>
+                                          <span className="detail-label">STATIC REMEDIATION GUIDANCE ({finding.confidence} confidence)</span>
                                           <p className="static-remediation">{finding.remediation}</p>
                                         </div>
                                       </div>
@@ -575,10 +609,10 @@ function App() {
                                       {aiReview ? (
                                         <div className="ai-review">
                                           <div className="ai-review-heading">
-                                            <strong>✨ DeepSeek AI Analizi ve Otomatik Kod Yaması</strong>
-                                            <span>{aiReview.priority} öncelik</span>
+                                            <strong>DeepSeek Security Analysis &amp; Candidate Patch Diff</strong>
+                                            <span>{aiReview.priority} priority</span>
                                             {aiReview.cwe !== 'unknown' && <code>{aiReview.cwe}</code>}
-                                            <span className="untrusted-badge">ADAY YAMA (İNSAN ONAYI GEREKLİ)</span>
+                                            <span className="untrusted-badge">UNTRUSTED AI CANDIDATE</span>
                                           </div>
 
                                           {aiReview.explanation && <p className="ai-explanation">{aiReview.explanation}</p>}
@@ -586,11 +620,11 @@ function App() {
                                           {aiReview.vulnerable_red && aiReview.hardened_green && (
                                             <div className="diff-container">
                                               <div className="diff-box diff-red">
-                                                <div className="diff-header">[-] Zafiyetli Kod (Kırmızı)</div>
+                                                <div className="diff-header">[-] Vulnerable Code (Red)</div>
                                                 <pre><code>{aiReview.vulnerable_red}</code></pre>
                                               </div>
                                               <div className="diff-box diff-green">
-                                                <div className="diff-header">[+] Güçlendirilmiş Güvenli Kod (Yeşil)</div>
+                                                <div className="diff-header">[+] Hardened Candidate Code (Green)</div>
                                                 <pre><code>{aiReview.hardened_green}</code></pre>
                                               </div>
                                             </div>
@@ -598,7 +632,7 @@ function App() {
 
                                           {aiReview.remediation && (
                                             <div className="ai-remediation-note">
-                                              <span>UYGULAMA NOTU</span>
+                                              <span>REMEDIATION NOTES</span>
                                               {aiReview.remediation}
                                             </div>
                                           )}
@@ -606,11 +640,14 @@ function App() {
                                           {pv && (
                                             <div className="patch-validation-bar">
                                               <div className="validation-badges">
-                                                <span className={`v-badge ${pv.syntax_valid ? 'v-pass' : 'v-fail'}`}>
-                                                  Syntax Kontrolü: {pv.syntax_valid ? 'GEÇTİ (PASS)' : 'HATA'}
+                                                <span className={`v-badge ${pv.syntax_valid ? 'v-pass' : 'v-fail'}`} title={pv.syntax_detail || ''}>
+                                                  1. Syntax: {pv.syntax_valid ? 'PASS' : 'FAIL'}
                                                 </span>
                                                 <span className={`v-badge ${pv.security_rescan_passed ? 'v-pass' : 'v-fail'}`}>
-                                                  Güvenlik Tekrar Taraması: {pv.security_rescan_passed ? 'TEMİZ (0 açık)' : 'UYARI'}
+                                                  2. Re-Scan: {pv.security_rescan_passed ? 'PASS (0 findings)' : 'FAIL'}
+                                                </span>
+                                                <span className={`v-badge ${pv.regression_test_passed ? 'v-pass' : 'v-fail'}`} title={pv.regression_detail || ''}>
+                                                  3. Regression: {pv.regression_test_passed ? 'PASS' : 'FAIL'}
                                                 </span>
                                               </div>
                                               <div className="human-gate">
@@ -620,7 +657,7 @@ function App() {
                                                     checked={!!approvedPatches[findingIndex]}
                                                     onChange={(e) => setApprovedPatches((prev) => ({ ...prev, [findingIndex]: e.target.checked }))}
                                                   />
-                                                  <span>Yeşil kodu inceledim ve onaylıyorum</span>
+                                                  <span>4. Human review verified</span>
                                                 </label>
                                                 <button
                                                   type="button"
@@ -628,7 +665,7 @@ function App() {
                                                   disabled={!approvedPatches[findingIndex] || !pv.accepted_for_review}
                                                   onClick={() => copyApprovedPatch(findingIndex, aiReview.hardened_green)}
                                                 >
-                                                  {copiedIndex === findingIndex ? '✓ Kopyalandı!' : 'Onaylı Yamayı Kopyala'}
+                                                  {copiedIndex === findingIndex ? '✓ Copied!' : 'Copy Approved Patch'}
                                                 </button>
                                               </div>
                                             </div>
@@ -636,7 +673,7 @@ function App() {
                                         </div>
                                       ) : (
                                         <div className="ai-prompt-hint">
-                                          <span>Bu bulgu için Kırmızı/Yeşil kod yaması görmek isterseniz üstteki <strong>&ldquo;AI Çözüm ve Kod Yaması Üret&rdquo;</strong> butonuna tıklayın.</span>
+                                          <span>Click <strong>&ldquo;Generate &amp; Verify AI Patches&rdquo;</strong> above to produce a 4-gate verified Red/Green diff for this finding.</span>
                                         </div>
                                       )}
                                     </div>
@@ -651,57 +688,56 @@ function App() {
                   ) : (
                     <div className="empty-findings">
                       <div className="empty-icon"><Icon name="check" size={20} /></div>
-                      <strong>Seçili filtrede güvenlik açığı bulunmadı</strong>
-                      <span>Farklı bir filtre seçebilir veya yeni bir proje tarayabilirsiniz.</span>
+                      <strong>No security findings for the selected filter</strong>
+                      <span>Try another severity filter or scan a different target repository.</span>
                     </div>
                   )}
                 </>
               ) : (
                 <div className="scan-empty">
                   <div className="scan-empty-art">
-                    <div className="scan-ring ring-one" />
-                    <div className="scan-ring ring-two" />
                     <div className="scan-center"><Icon name="shield" size={29} /></div>
                   </div>
-                  <strong>Henüz bir proje taranmadı</strong>
-                  <span>Üstteki panelden bir klasör seçin (`acikli-site` veya `demo-project`), GitHub URL girin ya da Website kontrolü başlatın.</span>
-                  <button className="text-button" onClick={() => fileInput.current?.click()}>Klasör Seç <Icon name="arrow" size={15} /></button>
+                  <strong>No project scanned yet</strong>
+                  <span>Select a local folder, enter a public GitHub URL, or run an authorized passive website header check above.</span>
+                  <button className="text-button" onClick={() => fileInput.current?.click()}>Choose Folder <Icon name="arrow" size={15} /></button>
                 </div>
               )}
 
               {report && (
                 <div className="panel-foot">
                   <Icon name="clock" size={14} />
-                  Son tarama: {report.scanTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  Last scan: {report.scanTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                   <span className="foot-separator">·</span>
-                  {report.uploadedFiles} dosya ({report.scan_duration_ms ?? 0} ms)
+                  {report.uploadedFiles} files ({report.scan_duration_ms ?? 0} ms)
+                  <span className="foot-separator">·</span>
+                  Engine v{report.scanner_version}
                 </div>
               )}
             </article>
 
-            {/* SAĞ SÜTUN: HEDEF ÖZETİ & KÜTÜPHANE / CVE LİSTESİ */}
             <div className="right-column">
               <article className="panel project-panel">
                 <div className="panel-heading compact-heading">
                   <div>
-                    <div className="panel-kicker">AKTİF HEDEF</div>
-                    <h2>{report?.project || 'Hedef Seçilmedi'}</h2>
+                    <div className="panel-kicker">ACTIVE TARGET</div>
+                    <h2>{report?.project || 'No Target Selected'}</h2>
                   </div>
                   <span className={`project-status ${report ? 'status-complete' : ''}`}>
-                    <span />{report ? 'Tamamlandı' : 'Bekliyor'}
+                    <span />{report ? 'Complete' : 'Waiting'}
                   </span>
                 </div>
                 {report ? (
                   <div className="project-stats">
-                    <div><span>Tarama Modu</span><strong>{report.intake_mode || 'local_folder'}</strong></div>
-                    <div><span>İncelenen Dosya</span><strong>{report.files_scanned}</strong></div>
-                    <div><span>Analiz Süresi</span><strong>{report.scan_duration_ms ?? 0} ms</strong></div>
-                    <div><span>Tespit Edilen Paket</span><strong>{dependencies.length}</strong></div>
+                    <div><span>Intake Mode</span><strong>{report.intake_mode || 'local_folder'}</strong></div>
+                    <div><span>Files Analyzed</span><strong>{report.files_scanned}</strong></div>
+                    <div><span>Scan Duration</span><strong>{report.scan_duration_ms ?? 0} ms</strong></div>
+                    <div><span>Dependencies</span><strong>{dependencies.length}</strong></div>
                   </div>
                 ) : (
                   <div className="project-placeholder">
                     <Icon name="folder" size={17} />
-                    <span>İlk taramadan sonra proje özeti burada görünür.</span>
+                    <span>Target telemetry appears after the first scan.</span>
                   </div>
                 )}
               </article>
@@ -709,10 +745,10 @@ function App() {
               <article className="panel dependencies-panel" id="dependencies">
                 <div className="panel-heading compact-heading">
                   <div>
-                    <div className="panel-kicker">TEDARİK ZİNCİRİ (OSV.DEV)</div>
-                    <h2>Kütüphaneler &amp; CVE</h2>
+                    <div className="panel-kicker">SUPPLY CHAIN (OSV.DEV)</div>
+                    <h2>Dependencies &amp; CVEs</h2>
                   </div>
-                  <span className="inventory-badge">{report?.online_lookup ? 'OSV AKTİF' : 'ENVANTER'}</span>
+                  <span className="inventory-badge">{report?.online_lookup ? 'OSV ACTIVE' : 'INVENTORY'}</span>
                 </div>
 
                 {dependencies.length ? (
@@ -728,15 +764,15 @@ function App() {
                             <div className="package-glyph">{dependency.name.slice(0, 1).toUpperCase()}</div>
                             <div className="dep-name-wrap">
                               <strong>{dependency.name}</strong>
-                              <span>{dependency.declared_version || 'sürüm sabitlenmemiş'} · {dependency.manifest}</span>
+                              <span>{dependency.declared_version || 'unpinned'} · {dependency.manifest}</span>
                             </div>
                             <div className="dep-badges">
                               {hasVuln ? (
                                 <span className="dep-badge-Red">{dependency.advisory_count} CVE</span>
                               ) : dependency.advisory_status === 'checked_no_known_advisories' ? (
-                                <span className="dep-badge-green">Temiz</span>
+                                <span className="dep-badge-green">Clean</span>
                               ) : (
-                                <span className="dep-badge-muted">Envanter</span>
+                                <span className="dep-badge-muted">Inventory</span>
                               )}
                               <span className={`chevron-icon ${isDepOpen ? 'rotated' : ''}`}>
                                 <Icon name="chevronDown" size={14} />
@@ -748,7 +784,7 @@ function App() {
                             <div className="dep-details">
                               {dependency.latest_version && (
                                 <div className="dep-meta-line">
-                                  Güncel Sürüm: <code>{dependency.latest_version}</code> ({dependency.version_status === 'update_available' ? 'Güncelleme Mevcut' : 'Güncel'})
+                                  Latest Registry Version: <code>{dependency.latest_version}</code> ({dependency.version_status === 'update_available' ? 'Update Available' : 'Current'})
                                 </div>
                               )}
                               {dependency.advisories?.length ? (
@@ -761,18 +797,18 @@ function App() {
                                     )}
                                     <p>{advisory.summary}</p>
                                     {advisory.fixed_versions?.length > 0 && (
-                                      <p className="fixed-ver">Çözülen sürüm: <strong>{advisory.fixed_versions.join(', ')}</strong></p>
+                                      <p className="fixed-ver">Fixed version(s): <strong>{advisory.fixed_versions.join(', ')}</strong></p>
                                     )}
                                   </div>
                                 ))
                               ) : (
-                                <div className="dep-clean-note">Bu paket sürümü için bilinen bir OSV kaydı bulunmadı.</div>
+                                <div className="dep-clean-note">No known OSV advisories found for this pinned version.</div>
                               )}
                               {aiDep && (
                                 <div className="ai-dependency-review">
-                                  <strong>✨ DeepSeek Önerisi</strong>
+                                  <strong>DeepSeek Advisory Guidance</strong>
                                   <p>{aiDep.explanation}</p>
-                                  {aiDep.remediation && <div><span>ÖNERİLEN AKSİYON:</span> {aiDep.remediation}</div>}
+                                  {aiDep.remediation && <div><span>RECOMMENDED ACTION:</span> {aiDep.remediation}</div>}
                                 </div>
                               )}
                             </div>
@@ -783,7 +819,7 @@ function App() {
                   </div>
                 ) : (
                   <div className="dependency-empty">
-                    {report ? 'Bağımlılık dosyası bulunamadı.' : 'Henüz paket taraması yapılmadı.'}
+                    {report ? 'No supported dependency manifest found.' : 'No dependency inventory yet.'}
                   </div>
                 )}
               </article>
@@ -791,8 +827,8 @@ function App() {
           </section>
 
           <footer className="page-footer">
-            <span>AICODESHIELD v0.2 <span className="footer-separator">/</span> SE 401 BİTİRME PROJESİ</span>
-            <span>Salt-okunur AST &amp; Pasif Analiz · İnsan Onaylı Kırmızı/Yeşil AI Yamaları</span>
+            <span>AICODESHIELD v0.3 <span className="footer-separator">/</span> SE 401 CAPSTONE PROJECT</span>
+            <span>Multi-Line &amp; Cross-File AST Taint · 4-Gate Patch Regression · SARIF 2.1.0 CI Export</span>
           </footer>
         </div>
       </main>
