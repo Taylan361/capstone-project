@@ -1,14 +1,16 @@
-import ast
 import json
 import os
 import re
-import textwrap
 import time
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from .scanner import _source_findings
+from .patch_verifier import verify_patch_candidate
+from .scanner import (
+    CONNECTION_URI_SECRET_PATTERN,
+    PEM_PRIVATE_KEY_PATTERN,
+    STANDALONE_TOKEN_PATTERN,
+)
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,10 +27,9 @@ INPUT_COST_PER_1M = 0.28
 OUTPUT_COST_PER_1M = 0.42
 
 SECRET_ASSIGNMENT = re.compile(
-    r'''(?i)(\b(?:api[_-]?key|secret|password|passwd|token|authorization|client[_-]?secret|private[_-]?key)\b\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)'''
+    r'''(?i)(\b[A-Za-z0-9_]*(?:api[_-]?key|secret|password|passwd|token|authorization|private[_-]?key|access[_-]?key)[A-Za-z0-9_]*\b\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)'''
 )
 BEARER_SECRET = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
-API_TOKEN = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b")
 
 
 def _load_local_env():
@@ -70,7 +71,9 @@ def configuration():
 def _redact(text):
     text = SECRET_ASSIGNMENT.sub(r"\1[REDACTED]", text)
     text = BEARER_SECRET.sub("Bearer [REDACTED]", text)
-    return API_TOKEN.sub("[REDACTED]", text)[:500]
+    text = CONNECTION_URI_SECRET_PATTERN.sub(r"\1[REDACTED]\3", text)
+    text = PEM_PRIVATE_KEY_PATTERN.sub("[REDACTED_PRIVATE_KEY_HEADER]", text)
+    return STANDALONE_TOKEN_PATTERN.sub("[REDACTED]", text)[:500]
 
 
 def _clean_findings(findings):
@@ -89,6 +92,7 @@ def _clean_findings(findings):
             "file": _redact(str(finding.get("file", "unknown"))[:160]),
             "line": finding.get("line") if isinstance(finding.get("line"), int) else None,
             "evidence": _redact(str(finding.get("evidence", ""))[:500]),
+            "taint_trace": _redact(str(finding.get("taint_trace", ""))[:300]) if finding.get("taint_trace") else None,
             "existing_remediation": _redact(str(finding.get("remediation", ""))[:300]),
         })
     return cleaned
@@ -128,106 +132,39 @@ def _clean_vulnerable_dependencies(dependencies):
     return cleaned[:MAX_DEPENDENCIES]
 
 
-def _check_js_balanced_syntax(code_str: str) -> bool:
-    stack = []
-    pairs = {")": "(", "]": "[", "}": "{"}
-    in_single = in_double = in_backtick = escaped = False
-    for ch in code_str:
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if not in_double and not in_backtick and ch == "'":
-            in_single = not in_single
-        elif not in_single and not in_backtick and ch == '"':
-            in_double = not in_double
-        elif not in_single and not in_double and ch == "`":
-            in_backtick = not in_backtick
-        elif not (in_single or in_double or in_backtick):
-            if ch in "([{":
-                stack.append(ch)
-            elif ch in ")]}":
-                if not stack or stack[-1] != pairs[ch]:
-                    return False
-                stack.pop()
-    return not stack and not in_single and not in_double and not in_backtick
-
-
-def validate_candidate_patch(file_path: str, candidate_code: str) -> dict:
-    """Validate an untrusted AI-generated patch using syntax parsing and security rule re-scanning."""
-    cleaned_code = (candidate_code or "").strip()
-    if not cleaned_code:
-        return {
-            "untrusted_candidate": True,
-            "requires_human_approval": True,
-            "syntax_valid": False,
-            "security_rescan_passed": False,
-            "residual_findings": [],
-            "accepted_for_review": False,
-            "status": "rejected_empty_patch",
-        }
-
-    ext = Path(file_path or "snippet.py").suffix.lower()
-    syntax_valid = True
-    if ext == ".py":
-        dedented = textwrap.dedent(cleaned_code)
-        try:
-            ast.parse(dedented)
-        except SyntaxError:
-            try:
-                ast.parse("def _wrapper():\n" + textwrap.indent(dedented, "    "))
-            except SyntaxError:
-                syntax_valid = False
-    elif ext in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}:
-        syntax_valid = _check_js_balanced_syntax(cleaned_code)
-
-    rescan_path = file_path if ext in {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"} else "snippet.py"
-    residual = [
-        item["rule_id"]
-        for item in _source_findings(rescan_path, cleaned_code)
-        if item["rule_id"] != "PY006" and item["rule_id"] != "JS005"
-    ]
-    rescan_passed = len(residual) == 0
-    accepted = syntax_valid and rescan_passed
-
-    return {
-        "untrusted_candidate": True,
-        "requires_human_approval": True,
-        "syntax_valid": syntax_valid,
-        "security_rescan_passed": rescan_passed,
-        "residual_findings": residual,
-        "accepted_for_review": accepted,
-        "status": "verified_candidate_awaiting_human_approval" if accepted else "rejected_unsafe_or_invalid_patch",
-    }
+def validate_candidate_patch(file_path: str, candidate_code: str, rule_id: str | None = None) -> dict:
+    """Delegate to the 4-gate automated patch verification & regression testing engine."""
+    return verify_patch_candidate(file_path, candidate_code, rule_id=rule_id)
 
 
 def _fallback_hardened_snippet(finding: dict) -> str:
     rule_id = finding.get("rule_id", "")
+    file_path = str(finding.get("file", "")).lower()
+    is_js = file_path.endswith((".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"))
+
     if rule_id == "PY001":
         return "import ast\nvalue = ast.literal_eval(user_input)"
-    if rule_id == "PY002":
+    if rule_id == "PY002" or (rule_id == "XFILE002" and not is_js):
         return "import shlex, subprocess\nsubprocess.run(shlex.split(command), shell=False, check=True)"
-    if rule_id == "PY003":
+    if rule_id == "PY003" or (rule_id == "XFILE001" and not is_js):
         return "cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))"
     if rule_id == "PY004":
         return "import json\ndata = json.loads(untrusted_payload)"
-    if rule_id == "PY005":
-        return "from markupsafe import escape\nreturn f'<div>{escape(user_query)}</div>'"
+    if rule_id == "PY005" or (rule_id == "XFILE003" and not is_js):
+        return "import html\nreturn f'<div>{html.escape(str(user_query))}</div>'"
     if rule_id == "PY006":
         return "@app.route('/search')\n@limiter.limit('60/minute')\ndef search():\n    return {'ok': True}"
-    if rule_id == "JS001":
+    if rule_id == "JS001" or (rule_id == "XFILE002" and is_js):
         return "const { execFile } = require('child_process');\nexecFile('/usr/bin/env', [safeArg], { shell: false }, callback);"
     if rule_id == "JS002":
         return "const parsed = JSON.parse(untrustedInput);"
-    if rule_id == "JS003":
+    if rule_id == "JS003" or (rule_id == "XFILE003" and is_js):
         return "element.textContent = String(userQuery);"
-    if rule_id == "JS004":
+    if rule_id == "JS004" or (rule_id == "XFILE001" and is_js):
         return "await db.query('SELECT * FROM users WHERE id = ?', [userId]);"
     if rule_id == "JS005":
         return "app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), (req, res) => { res.json({ ok: true }); });"
-    if rule_id == "SEC001":
+    if rule_id in {"SEC001", "SEC002", "SEC003"}:
         return "import os\napi_key = os.environ.get('APP_API_KEY')"
     if rule_id in {"PKG001", "PKG002"}:
         return '"scripts": { "build": "tsc --noEmit" }'
@@ -368,10 +305,18 @@ def explain_findings(findings, dependencies=None):
             source_finding = cleaned[index]
             vuln_red = _safe_text(review.get("vulnerable_red"), 400) or source_finding["evidence"]
             candidate_green = _safe_text(review.get("hardened_green"), 600) or _fallback_hardened_snippet(source_finding)
-            validation = validate_candidate_patch(source_finding["file"], candidate_green)
+            validation = validate_candidate_patch(
+                source_finding["file"],
+                candidate_green,
+                rule_id=source_finding["rule_id"],
+            )
             if not validation["accepted_for_review"]:
                 fallback_green = _fallback_hardened_snippet(source_finding)
-                fallback_validation = validate_candidate_patch(source_finding["file"], fallback_green)
+                fallback_validation = validate_candidate_patch(
+                    source_finding["file"],
+                    fallback_green,
+                    rule_id=source_finding["rule_id"],
+                )
                 if fallback_validation["accepted_for_review"]:
                     candidate_green = fallback_green
                     validation = fallback_validation
