@@ -4,6 +4,8 @@ import re
 import time
 from pathlib import Path, PurePosixPath
 
+from .compliance import compute_posture_score, enrich_finding
+
 
 MAX_FILE_BYTES = 1_048_576
 MAX_LOCKFILE_BYTES = 5_242_880
@@ -1080,12 +1082,14 @@ def _prefer_npm_lock_versions(dependencies):
 
 
 def _report(project_name: str, files_scanned: int, findings: list, dependencies: list, scan_duration_ms: float = 0.0):
+    enriched_findings = [enrich_finding(f) for f in findings]
     return {
         "scanner_version": "0.3.0",
         "project": project_name,
         "files_scanned": files_scanned,
         "scan_duration_ms": scan_duration_ms,
-        "findings": findings,
+        "posture": compute_posture_score(enriched_findings, dependencies),
+        "findings": enriched_findings,
         "dependencies": dependencies,
         "dependency_check_status": "inventory_only; online checks were not requested",
     }

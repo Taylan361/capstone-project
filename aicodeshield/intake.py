@@ -11,6 +11,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .compliance import compute_posture_score, enrich_finding
 from .scanner import (
     LOCKFILE_NAMES,
     MAX_FILE_BYTES,
@@ -300,7 +301,7 @@ def inspect_website_passive(target_url: str, authorized: bool = False, allowed_h
         raise RuntimeError("Passive website inspection failed or timed out.") from exc
 
     body_text = body_bytes.decode("utf-8", errors="replace")
-    findings = evaluate_passive_web_response(target_url.strip(), raw_headers, set_cookies, body_text)
+    findings = [enrich_finding(f) for f in evaluate_passive_web_response(target_url.strip(), raw_headers, set_cookies, body_text)]
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 
     return {
@@ -309,6 +310,7 @@ def inspect_website_passive(target_url: str, authorized: bool = False, allowed_h
         "intake_mode": "passive_website_inspection",
         "files_scanned": 1,
         "scan_duration_ms": duration_ms,
+        "posture": compute_posture_score(findings, []),
         "findings": findings,
         "dependencies": [],
         "dependency_check_status": "not_applicable_for_passive_website_inspection",

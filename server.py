@@ -3,6 +3,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from aicodeshield.ai_remediation import configuration as ai_configuration, explain_findings
+from aicodeshield.compliance import build_markdown_audit_report, compute_posture_score
 from aicodeshield.dependency_check import check_dependencies
 from aicodeshield.intake import fetch_github_repository, inspect_website_passive
 from aicodeshield.sarif_export import build_sarif_report
@@ -22,6 +23,7 @@ def build_scan_report(project_name, files, online_lookup=False):
         report["dependencies"] = dependencies
         report["dependency_check_status"] = lookup_metadata["status"]
         report["online_lookup"] = lookup_metadata
+        report["posture"] = compute_posture_score(report["findings"], dependencies)
     return report
 
 
@@ -53,7 +55,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
-        allowed_routes = {"/api/scan", "/api/scan/github", "/api/scan/website", "/api/ai/remediate", "/api/export/sarif"}
+        allowed_routes = {
+            "/api/scan",
+            "/api/scan/github",
+            "/api/scan/website",
+            "/api/ai/remediate",
+            "/api/export/sarif",
+            "/api/export/markdown",
+        }
         if self.path not in allowed_routes:
             self._json_response(404, {"error": "API route not found"})
             return
@@ -77,6 +86,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 return
             sarif_doc = build_sarif_report(payload)
             self._json_response(200, sarif_doc)
+            return
+
+        if self.path == "/api/export/markdown":
+            if not isinstance(payload, dict) or not isinstance(payload.get("report"), dict):
+                self._json_response(400, {"error": "Expected a report object"})
+                return
+            md_text = build_markdown_audit_report(payload["report"], payload.get("ai_reviews"))
+            self._json_response(200, {"markdown": md_text})
             return
 
         if self.path == "/api/ai/remediate":

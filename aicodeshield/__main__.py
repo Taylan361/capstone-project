@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 
+from .compliance import build_markdown_audit_report, compute_posture_score
 from .dependency_check import check_dependencies
 from .sarif_export import build_sarif_report
 from .scanner import scan_project
@@ -10,7 +11,7 @@ from .scanner import scan_project
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run read-only security checks on a project directory.")
     parser.add_argument("project", type=Path, help="Path to the project directory to scan")
-    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text", help="Report output format")
+    parser.add_argument("--format", choices=("text", "json", "sarif", "markdown"), default="text", help="Report output format")
     parser.add_argument("--online", action="store_true", help="Enable optional public registry & OSV.dev CVE lookups")
     parser.add_argument("--output", type=Path, help="Optional file path to save the report")
     args = parser.parse_args()
@@ -24,6 +25,14 @@ def main() -> int:
         report["dependencies"] = dependencies
         report["dependency_check_status"] = lookup_metadata["status"]
         report["online_lookup"] = lookup_metadata
+        report["posture"] = compute_posture_score(report["findings"], dependencies)
+
+    if args.format == "markdown":
+        md_doc = build_markdown_audit_report(report)
+        if args.output:
+            args.output.write_text(md_doc, encoding="utf-8")
+        print(md_doc)
+        return 0
 
     if args.format == "sarif":
         sarif_doc = build_sarif_report(report)

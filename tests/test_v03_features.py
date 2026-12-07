@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from aicodeshield.compliance import build_markdown_audit_report, classify_file_scope
 from aicodeshield.intake import evaluate_passive_web_response
 from aicodeshield.patch_verifier import verify_patch_candidate
 from aicodeshield.sarif_export import build_sarif_report, validate_sarif_structure
@@ -182,6 +183,38 @@ class Cycle3FeatureTests(unittest.TestCase):
         self.assertIn("SEC002", rule_ids)
         self.assertIn("SEC003", rule_ids)
         self.assertNotIn("SuperSecretPass99", json.dumps(report))
+
+    def test_owasp_nist_enrichment_and_scope_classification(self):
+        self.assertEqual("test_or_example", classify_file_scope("tests/test_api.py"))
+        self.assertEqual("test_or_example", classify_file_scope("examples/demo/app.js"))
+        self.assertEqual("production", classify_file_scope("src/services/auth.py"))
+
+        report = scan_sources("enriched-demo", [
+            {"path": "src/auth.py", "content": "def q(c, u):\n    c.execute(f'SELECT * FROM t WHERE id={u}')\n"},
+            {"path": "tests/test_auth.py", "content": "secret = 'placeholder-test-secret-123'\n"},
+        ])
+        self.assertIn("posture", report)
+        self.assertIsInstance(report["posture"]["score"], int)
+        prod_finding = next(f for f in report["findings"] if f["rule_id"] == "PY003")
+        self.assertEqual("A03:2021 Injection", prod_finding["owasp"])
+        self.assertEqual("PW.5.1", prod_finding["nist_ssdf"])
+        self.assertEqual("production", prod_finding["scope_context"])
+        self.assertEqual(3, len(prod_finding["attack_flow"]))
+
+    def test_markdown_executive_audit_report_and_sandbox_proof(self):
+        report = scan_sources("audit-demo", [
+            {"path": "app.py", "content": "def q(c, u):\n    c.execute(f'SELECT * FROM users WHERE id={u}')\n"},
+        ])
+        pv = verify_patch_candidate(
+            "app.py",
+            "c.execute('SELECT * FROM users WHERE id = ?', (u,))",
+            rule_id="PY003",
+        )
+        self.assertIn("SQLite (:memory:) sandbox verified", pv["sandbox_proof"])
+        md = build_markdown_audit_report(report, {0: {"hardened_green": "c.execute('SELECT * FROM users WHERE id = ?', (u,))", "patch_validation": pv}})
+        self.assertIn("# AICodeShield Executive Security Audit Report", md)
+        self.assertIn("A03:2021 Injection", md)
+        self.assertIn("PW.5.1", md)
 
 
 if __name__ == "__main__":

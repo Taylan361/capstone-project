@@ -56,6 +56,8 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [hideTestFiles, setHideTestFiles] = useState(false);
   const [groupByCategory, setGroupByCategory] = useState(true);
   const [onlineLookup, setOnlineLookup] = useState(true);
   const [aiConsent, setAiConsent] = useState(true);
@@ -76,6 +78,7 @@ function App() {
 
   const findings = report?.findings ?? [];
   const dependencies = report?.dependencies ?? [];
+  const posture = report?.posture ?? null;
   const advisoryCount = dependencies.reduce((total, dependency) => total + (dependency.advisory_count ?? dependency.advisories?.length ?? 0), 0);
   const advisorySeverityRank = { critical: 4, high: 3, medium: 2, low: 1, unknown: 0 };
 
@@ -86,27 +89,36 @@ function App() {
     return rightSeverity - leftSeverity || countDifference || left.name.localeCompare(right.name);
   });
 
-  const counts = useMemo(() => ({
-    all: findings.length,
-    high: findings.filter((finding) => finding.severity === 'high').length,
-    medium: findings.filter((finding) => finding.severity === 'medium').length,
-    low: findings.filter((finding) => finding.severity === 'low' || finding.severity === 'info').length,
-  }), [findings]);
-
-  const filteredFindings = useMemo(
-    () => (
-      filter === 'all'
-        ? findings
-        : filter === 'low'
-          ? findings.filter((finding) => finding.severity === 'low' || finding.severity === 'info')
-          : findings.filter((finding) => finding.severity === filter)
-    ),
-    [findings, filter]
+  const scopedFindings = useMemo(
+    () => (hideTestFiles ? findings.filter((f) => f.scope_context !== 'test_or_example') : findings),
+    [findings, hideTestFiles]
   );
+
+  const counts = useMemo(() => ({
+    all: scopedFindings.length,
+    high: scopedFindings.filter((finding) => finding.severity === 'high').length,
+    medium: scopedFindings.filter((finding) => finding.severity === 'medium').length,
+    low: scopedFindings.filter((finding) => finding.severity === 'low' || finding.severity === 'info').length,
+    testCount: findings.filter((finding) => finding.scope_context === 'test_or_example').length,
+  }), [scopedFindings, findings]);
+
+  const filteredFindings = useMemo(() => {
+    const bySev =
+      filter === 'all'
+        ? scopedFindings
+        : filter === 'low'
+          ? scopedFindings.filter((finding) => finding.severity === 'low' || finding.severity === 'info')
+          : scopedFindings.filter((finding) => finding.severity === filter);
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return bySev;
+    return bySev.filter((f) =>
+      [f.title, f.file, f.rule_id, f.cwe, f.owasp, f.evidence].some((v) => String(v || '').toLowerCase().includes(q))
+    );
+  }, [scopedFindings, filter, searchQuery]);
 
   const groupedFindings = useMemo(() => {
     if (!groupByCategory) {
-      return [['All Detected Findings', filteredFindings]];
+      return [['All Matching Security Findings', filteredFindings]];
     }
     const groups = new Map();
     for (const item of filteredFindings) {
@@ -116,6 +128,17 @@ function App() {
     }
     return Array.from(groups.entries());
   }, [filteredFindings, groupByCategory]);
+
+  const hasAiPatches = Object.keys(aiReviews).length > 0 || Object.keys(aiDependencyReviews).length > 0;
+
+  const pipelineStages = [
+    { step: '1. Safe Intake', desc: 'SSRF & Zip-Slip guarded read-only ingestion', done: !!report },
+    { step: '2. AST & Cross-File Taint', desc: 'Multi-line Python AST & JS module flow', done: !!report },
+    { step: '3. OSV.dev Supply-Chain', desc: onlineLookup ? 'Live npm/PyPI CVE batch lookup' : 'Offline manifest inventory', done: !!report && !!report.online_lookup },
+    { step: '4. 20-Pattern Secret Mask', desc: 'Keys, URIs & PEMs redacted locally', done: !!report },
+    { step: '5. 4-Gate Sandbox AI Diff', desc: 'Syntax + Re-Scan + Isolated Regression', done: hasAiPatches },
+    { step: '6. SARIF 2.1.0 & Audit', desc: 'GitHub CI & OWASP/NIST report ready', done: !!report },
+  ];
 
   useEffect(() => {
     fetch('/api/ai/status')
@@ -318,6 +341,29 @@ function App() {
     }
   }
 
+  async function downloadMarkdownAudit() {
+    if (!report) return;
+    setError('');
+    try {
+      const response = await fetch('/api/export/markdown', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ report, ai_reviews: aiReviews }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not generate Executive Audit report.');
+      const blob = new Blob([data.markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${(report.project || 'aicodeshield').replace(/[^a-zA-Z0-9_-]/g, '_')}-audit-report.md`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (mdError) {
+      setError(mdError.message || 'Audit report export failed.');
+    }
+  }
+
   function navigate(label, target) {
     setActiveNav(label);
     document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -328,21 +374,31 @@ function App() {
       <aside className="sidebar">
         <div className="brand-lockup">
           <div className="brand-mark"><Icon name="shield" size={23} /></div>
-          <div><div className="brand-name">AICodeShield</div><div className="brand-caption">SECURITY PLATFORM v0.3</div></div>
+          <div><div className="brand-name">AICodeShield</div><div className="brand-caption">SECURITY WORKBENCH v0.3</div></div>
         </div>
-        <div className="nav-label">WORKSPACE</div>
+        <div className="nav-label">NAVIGATION</div>
         <nav className="main-nav" aria-label="Main navigation">
-          <button className={`nav-item ${activeNav === 'Overview' ? 'active' : ''}`} onClick={() => navigate('Overview', 'overview')}><Icon name="grid" />Overview</button>
+          <button className={`nav-item ${activeNav === 'Overview' ? 'active' : ''}`} onClick={() => navigate('Overview', 'overview')}><Icon name="grid" />Executive Overview</button>
           <button className={`nav-item ${activeNav === 'Project scan' ? 'active' : ''}`} onClick={() => { setActiveNav('Project scan'); fileInput.current?.click(); }}><Icon name="scan" />Select &amp; Scan Folder</button>
-          <button className={`nav-item ${activeNav === 'Findings' ? 'active' : ''}`} onClick={() => navigate('Findings', 'findings')}><Icon name="report" />Security Findings <span className="nav-count">{findings.length}</span></button>
-          <button className={`nav-item ${activeNav === 'Dependencies' ? 'active' : ''}`} onClick={() => navigate('Dependencies', 'dependencies')}><Icon name="folder" />Dependencies (CVE) <span className="nav-count">{dependencies.length}</span></button>
+          <button className={`nav-item ${activeNav === 'Findings' ? 'active' : ''}`} onClick={() => navigate('Findings', 'findings')}><Icon name="report" />Security Findings <span className="nav-count">{counts.all}</span></button>
+          <button className={`nav-item ${activeNav === 'Dependencies' ? 'active' : ''}`} onClick={() => navigate('Dependencies', 'dependencies')}><Icon name="folder" />Supply-Chain (CVE) <span className="nav-count">{dependencies.length}</span></button>
         </nav>
+
+        <div className="sidebar-guide">
+          <div className="guide-title">HOW IT WORKS</div>
+          <ol className="guide-steps">
+            <li><strong>Choose Target:</strong> Scan a local folder, GitHub URL, or authorized website.</li>
+            <li><strong>Inspect Flow:</strong> Click any finding title to see its 3-step attack path &amp; OWASP mapping.</li>
+            <li><strong>Verify AI Fix:</strong> Generate Red/Green diffs verified in an isolated sandbox before approving.</li>
+          </ol>
+        </div>
+
         <div className="sidebar-bottom">
           <div className="local-card">
             <div className="local-card-icon"><Icon name="lock" size={17} /></div>
             <div>
-              <strong>Read-Only &amp; Verified</strong>
-              <p>Zero target code execution; 4-gate patch regression &amp; SARIF 2.1.0 CI export.</p>
+              <strong>Zero-Execution Guarantee</strong>
+              <p>Target code &amp; npm hooks are never executed; 20 secret classes are masked locally.</p>
             </div>
           </div>
           <div className="profile-row">
@@ -360,16 +416,19 @@ function App() {
         <header className="topbar">
           <div className="breadcrumb">
             Workspace <Icon name="chevronRight" size={14} />
-            <span>{report?.project || 'Ready to Scan'}</span>
+            <span>{report?.project || 'Awaiting Target Selection'}</span>
           </div>
           <div className="topbar-right">
-            <span className="privacy-pill"><span className="privacy-dot" />AST TAINT + OSV + SARIF 2.1.0</span>
+            <span className="privacy-pill"><span className="privacy-dot" />BYOK LOCAL ENGINE · SARIF 2.1.0</span>
             {report && (
               <>
+                <button className="button button-secondary btn-sm" onClick={downloadMarkdownAudit} title="Download compliance-ready OWASP/NIST Markdown audit report">
+                  <Icon name="report" size={14} /> Audit Report (.md)
+                </button>
                 <button className="button button-secondary btn-sm" onClick={downloadJsonReport}>
                   <Icon name="report" size={14} /> Export JSON
                 </button>
-                <button className="button button-primary btn-sm" onClick={downloadSarifReport}>
+                <button className="button button-primary btn-sm" onClick={downloadSarifReport} title="Download OASIS SARIF 2.1.0 for GitHub Code Scanning CI">
                   <Icon name="report" size={14} /> Export SARIF 2.1.0
                 </button>
               </>
@@ -378,14 +437,28 @@ function App() {
         </header>
 
         <div className="page-wrap">
+          {/* LIVE 6-STAGE PIPELINE EXPLAINER STRIP */}
+          <section className="pipeline-strip" aria-label="6-stage verification pipeline">
+            {pipelineStages.map((st) => (
+              <div className={`pipeline-step ${st.done ? 'step-done' : ''}`} key={st.step}>
+                <div className="step-head">
+                  <span className="step-dot">{st.done ? '✓' : '•'}</span>
+                  <strong>{st.step}</strong>
+                </div>
+                <small>{st.desc}</small>
+              </div>
+            ))}
+          </section>
+
+          {/* 2-CARD ACTION DOCK */}
           <section className="control-dock">
             <div className="dock-card">
               <div className="dock-header">
                 <div>
-                  <span className="dock-kicker">STEP 1 · SCAN TARGET INTAKE</span>
-                  <h2>Start Repository or Website Analysis</h2>
+                  <span className="dock-kicker">STEP 1 · TARGET INTAKE</span>
+                  <h2>Select Repository or Authorized Endpoint</h2>
                 </div>
-                <label className="osv-toggle" title="Queries npm, PyPI, and Google OSV.dev for pinned package CVEs">
+                <label className="osv-toggle" title="Queries npm, PyPI, and Google OSV.dev (/v1/querybatch) for exact pinned dependency CVEs">
                   <input type="checkbox" checked={onlineLookup} onChange={(e) => setOnlineLookup(e.target.checked)} />
                   <span>OSV.dev CVE Lookup: {onlineLookup ? 'ON' : 'OFF'}</span>
                 </label>
@@ -408,7 +481,7 @@ function App() {
                   <div className="folder-action-row">
                     <div className="folder-desc">
                       <strong>Analyze Local Project Directory</strong>
-                      <span>Runs multi-line Python AST &amp; cross-file taint checks on Python, JS/TS, HTML, and manifests.</span>
+                      <span>Runs two-pass Python AST &amp; cross-file taint tracking across `.py`, `.js/.ts`, `.html`, and package manifests.</span>
                     </div>
                     <button className="button button-primary" onClick={() => fileInput.current?.click()} disabled={loading}>
                       {loading ? <span className="spinner" /> : <Icon name="scan" size={16} />}
@@ -424,7 +497,7 @@ function App() {
                     <button className="button button-primary" type="submit" disabled={loading || !githubUrl.trim()}>
                       {loading ? 'Fetching…' : 'Scan GitHub Repo'}
                     </button>
-                    <small className="intake-hint">SSRF &amp; Zip-Slip guarded; archive extracted in memory (&lt;=15 MiB) with zero script execution.</small>
+                    <small className="intake-hint">SSRF &amp; Zip-Slip guarded; ZIP archive extracted strictly in memory (&lt;=15 MiB) with zero script execution.</small>
                   </form>
                 )}
 
@@ -436,7 +509,7 @@ function App() {
                     </button>
                     <label className="auth-check">
                       <input type="checkbox" checked={websiteAuthorized} onChange={(e) => setWebsiteAuthorized(e.target.checked)} />
-                      <span>I confirm explicit authorization to inspect this host (Passive single-GET only; missing rate-limit headers are informational).</span>
+                      <span>I confirm explicit authorization to inspect this host (Single-GET passive header inspection only; missing RateLimit headers are informational).</span>
                     </label>
                   </form>
                 )}
@@ -446,22 +519,22 @@ function App() {
             <div className="dock-card ai-dock-card">
               <div className="dock-header">
                 <div>
-                  <span className="dock-kicker">STEP 2 · 4-GATE AI CANDIDATE PATCH ENGINE</span>
-                  <h2>DeepSeek Red / Green Code Diffs</h2>
+                  <span className="dock-kicker">STEP 2 · 4-GATE SANDBOXED AI REMEDIATION</span>
+                  <h2>DeepSeek Red / Green Candidate Patch Engine</h2>
                 </div>
                 <span className={`ai-badge ${aiStatus.configured ? 'ai-ready' : ''}`}>
-                  {aiStatus.configured ? `Model: ${aiStatus.api_model || aiStatus.model}` : 'API Key Missing'}
+                  {aiStatus.configured ? `BYOK: ${aiStatus.api_model || aiStatus.model}` : 'API Key Missing'}
                 </span>
               </div>
 
               <p className="ai-dock-desc">
-                Generates <strong>Red (Vulnerable)</strong> vs. <strong>Green (Untrusted Candidate Fix)</strong> diffs. Every candidate patch must pass <em>Syntax Check</em>, <em>Security Re-Scan</em>, <em>Automated Regression Test</em>, and <em>Human Approval</em>.
+                Produces side-by-side <strong>Red (Vulnerable)</strong> vs. <strong>Green (Hardened Fix)</strong> code diffs. Every untrusted AI patch is automatically tested across <em>1. Syntax</em>, <em>2. Security Re-Scan</em>, and <em>3. Isolated Sandbox Regression</em> before <em>4. Human Approval</em>.
               </p>
 
               <div className="ai-dock-Footer">
                 <label className="ai-consent">
                   <input type="checkbox" checked={aiConsent} onChange={(e) => setAiConsent(e.target.checked)} />
-                  <span>I consent to sending secret-masked (`[REDACTED]`) findings to DeepSeek API</span>
+                  <span>I consent to sending secret-masked (`[REDACTED]`) snippets to DeepSeek API</span>
                 </label>
                 <button
                   className="button button-primary ai-trigger-btn"
@@ -469,13 +542,13 @@ function App() {
                   disabled={!report || (!findings.length && !advisoryCount) || !aiConsent || !aiStatus.configured || aiLoading}
                 >
                   <Icon name="spark" size={16} />
-                  {aiLoading ? 'Validating Patches…' : Object.keys(aiReviews).length ? 'Refresh AI Patches' : 'Generate & Verify AI Patches'}
+                  {aiLoading ? 'Running 4-Gate Sandbox…' : Object.keys(aiReviews).length ? 'Refresh AI Patches' : 'Generate & Verify AI Patches'}
                 </button>
               </div>
 
               {aiTelemetry && (
                 <div className="telemetry-strip">
-                  <span>Latency: <strong>{aiTelemetry.latency_ms} ms</strong></span>
+                  <span>API Latency: <strong>{aiTelemetry.latency_ms} ms</strong></span>
                   <span>Tokens: <strong>{aiTelemetry.total_tokens}</strong> ({aiTelemetry.prompt_tokens} in / {aiTelemetry.completion_tokens} out)</span>
                   <span>Est. Cost: <strong>${aiTelemetry.estimated_cost_usd} USD</strong></span>
                 </div>
@@ -490,7 +563,14 @@ function App() {
             </div>
           )}
 
-          <section className="metrics-grid" aria-label="Scan summary">
+          {/* 5-CARD EXECUTIVE SUMMARY METRICS */}
+          <section className="metrics-grid metrics-five" aria-label="Scan summary">
+            <article className="metric-card metric-posture">
+              <div className="metric-top"><span>SECURITY POSTURE</span><span className="grade-badge">{posture ? `GRADE ${posture.grade}` : '—'}</span></div>
+              <div className="metric-value">{posture ? `${posture.score}/100` : '—'}</div>
+              <div className="posture-bar-track"><div className="posture-bar-fill" style={{ width: `${posture ? posture.score : 0}%` }} /></div>
+              <div className="metric-foot">{posture ? posture.label : 'Weighted by severity & CVEs'}</div>
+            </article>
             <article className="metric-card metric-total">
               <div className="metric-top"><span>TOTAL FINDINGS</span><span className="metric-icon"><Icon name="report" /></span></div>
               <div className="metric-value">{report ? counts.all : '—'}</div>
@@ -499,17 +579,17 @@ function App() {
             <article className="metric-card">
               <div className="metric-top"><span>HIGH SEVERITY</span><span className="metric-signal signal-high" /></div>
               <div className="metric-value">{report ? counts.high : '—'}</div>
-              <div className="metric-foot">Immediate remediation priority</div>
+              <div className="metric-foot"> Exploitable / critical sinks</div>
             </article>
             <article className="metric-card">
-              <div className="metric-top"><span>MEDIUM SEVERITY</span><span className="metric-signal signal-medium" /></div>
-              <div className="metric-value">{report ? counts.medium : '—'}</div>
-              <div className="metric-foot">Defense-in-depth hardening</div>
+              <div className="metric-top"><span>MEDIUM &amp; INFO</span><span className="metric-signal signal-medium" /></div>
+              <div className="metric-value">{report ? counts.medium + counts.low : '—'}</div>
+              <div className="metric-foot">{report ? `${counts.medium} medium · ${counts.low} low/info` : 'Hardening & passive checks'}</div>
             </article>
             <article className="metric-card">
-              <div className="metric-top"><span>PACKAGES &amp; CVE (OSV)</span><span className="metric-icon"><Icon name="folder" /></span></div>
-              <div className="metric-value">{report ? dependencies.length : '—'}</div>
-              <div className="metric-foot">{report?.online_lookup ? `${advisoryCount} known OSV advisories` : 'Offline manifest inventory'}</div>
+              <div className="metric-top"><span>SUPPLY-CHAIN CVEs</span><span className="metric-icon"><Icon name="folder" /></span></div>
+              <div className="metric-value">{report ? advisoryCount : '—'}</div>
+              <div className="metric-foot">{report ? `Across ${dependencies.length} declared packages` : 'Google OSV.dev advisories'}</div>
             </article>
           </section>
 
@@ -517,14 +597,14 @@ function App() {
             <article className="panel findings-panel" id="findings">
               <div className="panel-heading">
                 <div>
-                  <div className="panel-kicker">ANALYSIS REPORT</div>
-                  <h2>Detected Security Findings</h2>
-                  <p>Click any finding headline to expand source evidence, taint trace, and 4-gate verified Red/Green AI diffs.</p>
+                  <div className="panel-kicker">DETAILED VULNERABILITY &amp; COMPLIANCE EXPLORER</div>
+                  <h2>Security Findings (Click Any Row for Attack Flow &amp; AI Patch)</h2>
+                  <p>Grouped by threat category for clarity. Click a finding headline to inspect why it is dangerous, its 3-step attack path, and its sandbox-verified fix.</p>
                 </div>
                 {report && findings.length > 0 && (
                   <div className="heading-controls">
                     <button type="button" className={`chip-toggle ${groupByCategory ? 'active' : ''}`} onClick={() => setGroupByCategory(!groupByCategory)}>
-                      {groupByCategory ? 'Grouped by Category' : 'Flat List'}
+                      {groupByCategory ? 'Grouped View' : 'Flat List'}
                     </button>
                     <button type="button" className="chip-toggle" onClick={toggleAllFindings}>
                       {Object.values(expandedFindings).some(Boolean) ? 'Collapse All' : 'Expand All'}
@@ -535,17 +615,35 @@ function App() {
 
               {report ? (
                 <>
-                  <div className="filter-row" role="group" aria-label="Filter findings by severity">
-                    {[
-                      ['all', 'All', counts.all],
-                      ['high', 'High', counts.high],
-                      ['medium', 'Medium', counts.medium],
-                      ['low', 'Low / Info', counts.low],
-                    ].map(([value, label, count]) => (
-                      <button key={value} className={`filter-chip ${filter === value ? 'selected' : ''}`} onClick={() => setFilter(value)}>
-                        {label}<span>{count}</span>
-                      </button>
-                    ))}
+                  <div className="filter-toolbar">
+                    <div className="filter-chips-wrap" role="group" aria-label="Filter findings by severity">
+                      {[
+                        ['all', 'All', counts.all],
+                        ['high', 'High', counts.high],
+                        ['medium', 'Medium', counts.medium],
+                        ['low', 'Low / Info', counts.low],
+                      ].map(([value, label, count]) => (
+                        <button key={value} className={`filter-chip ${filter === value ? 'selected' : ''}`} onClick={() => setFilter(value)}>
+                          {label}<span>{count}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="toolbar-right">
+                      {counts.testCount > 0 && (
+                        <label className="scope-filter-toggle" title="Hide findings located inside tests/, examples/, or docs/ folders">
+                          <input type="checkbox" checked={hideTestFiles} onChange={(e) => setHideTestFiles(e.target.checked)} />
+                          <span>Hide Test/Example Files ({counts.testCount})</span>
+                        </label>
+                      )}
+                      <input
+                        type="search"
+                        className="finding-search"
+                        placeholder="Search file, rule, CWE, OWASP…"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                      />
+                    </div>
                   </div>
 
                   {filteredFindings.length ? (
@@ -563,6 +661,7 @@ function App() {
                               const isExpanded = !!expandedFindings[findingIndex];
                               const aiReview = aiReviews[findingIndex];
                               const pv = aiReview?.patch_validation;
+                              const isTestScope = finding.scope_context === 'test_or_example';
 
                               return (
                                 <article className={`finding-card ${isExpanded ? 'is-open' : ''}`} key={`${finding.rule_id}-${finding.file}-${finding.line}-${idx}`}>
@@ -575,12 +674,18 @@ function App() {
                                         <span>·</span>
                                         <span>{finding.rule_id}</span>
                                         {finding.cwe && <><span>·</span><code>{finding.cwe}</code></>}
-                                        {finding.taint_trace && <span className="taint-chip">Multi-Line / Cross-File Trace</span>}
+                                        {finding.owasp && <span className="owasp-chip">{finding.owasp}</span>}
+                                        {isTestScope && <span className="scope-chip">Test/Example Fixture</span>}
+                                        {finding.taint_trace && <span className="taint-chip">Taint Flow Trace</span>}
                                       </span>
                                     </div>
                                     <div className="summary-right">
-                                      {aiReview && <span className="ai-ready-pill">AI Diff Ready</span>}
-                                      <span className="expand-label">{isExpanded ? 'Hide' : 'Details'}</span>
+                                      {aiReview && (
+                                        <span className="ai-ready-pill">
+                                          {pv?.accepted_for_review ? '✓ Sandbox Verified' : 'AI Diff Ready'}
+                                        </span>
+                                      )}
+                                      <span className="expand-label">{isExpanded ? 'Hide' : 'Explain'}</span>
                                       <span className={`chevron-icon ${isExpanded ? 'rotated' : ''}`}>
                                         <Icon name="chevronDown" size={16} />
                                       </span>
@@ -589,27 +694,52 @@ function App() {
 
                                   {isExpanded && (
                                     <div className="finding-details-body">
+                                      {/* SECTION A: PLAIN-ENGLISH EXPLANATION & 3-STEP ATTACK FLOW */}
+                                      <div className="explainer-card">
+                                        <div className="explainer-top">
+                                          <span className="detail-label">WHY IS THIS DANGEROUS? (PLAIN-ENGLISH IMPACT)</span>
+                                          <div className="compliance-tags">
+                                            {finding.owasp && <span>OWASP: {finding.owasp}</span>}
+                                            {finding.cwe && <span>MITRE: {finding.cwe}</span>}
+                                            {finding.nist_ssdf && <span>NIST SSDF: {finding.nist_ssdf}</span>}
+                                          </div>
+                                        </div>
+                                        <p className="why-dangerous-text">{finding.why_dangerous}</p>
+
+                                        {Array.isArray(finding.attack_flow) && finding.attack_flow.length > 0 && (
+                                          <div className="attack-flow-grid">
+                                            {finding.attack_flow.map((stepText, sIdx) => (
+                                              <div className="attack-step-box" key={sIdx}>
+                                                <span>{stepText}</span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      {/* SECTION B: TAINT TRACE & REDACTED CODE EVIDENCE */}
                                       {finding.taint_trace && (
                                         <div className="taint-trace-banner">
-                                          <strong>TAINT PROPAGATION TRACE:</strong> <code>{finding.taint_trace}</code>
+                                          <strong>MULTI-LINE / CROSS-FILE TAINT TRACE:</strong> <code>{finding.taint_trace}</code>
                                         </div>
                                       )}
 
                                       <div className="detail-grid">
                                         <div className="detail-box">
-                                          <span className="detail-label">DETECTED SOURCE EVIDENCE ({finding.file}:{finding.line})</span>
+                                          <span className="detail-label">DETECTED SOURCE LINE ({finding.file}:{finding.line} — SECRETS REDACTED)</span>
                                           <div className="finding-evidence">{finding.evidence}</div>
                                         </div>
                                         <div className="detail-box">
-                                          <span className="detail-label">STATIC REMEDIATION GUIDANCE ({finding.confidence} confidence)</span>
+                                          <span className="detail-label">HOW TO FIX IT ({finding.confidence.toUpperCase()} CONFIDENCE)</span>
                                           <p className="static-remediation">{finding.remediation}</p>
                                         </div>
                                       </div>
 
+                                      {/* SECTION C: DEEPSEEK DIFF + 4-GATE SANDBOX PROOF */}
                                       {aiReview ? (
                                         <div className="ai-review">
                                           <div className="ai-review-heading">
-                                            <strong>DeepSeek Security Analysis &amp; Candidate Patch Diff</strong>
+                                            <strong>DeepSeek Contextual Analysis &amp; 4-Gate Candidate Patch</strong>
                                             <span>{aiReview.priority} priority</span>
                                             {aiReview.cwe !== 'unknown' && <code>{aiReview.cwe}</code>}
                                             <span className="untrusted-badge">UNTRUSTED AI CANDIDATE</span>
@@ -630,9 +760,16 @@ function App() {
                                             </div>
                                           )}
 
+                                          {pv?.sandbox_proof && (
+                                            <div className="sandbox-proof-box">
+                                              <strong>ISOLATED SANDBOX VERIFICATION PROOF (GATE 3):</strong>
+                                              <span>{pv.sandbox_proof}</span>
+                                            </div>
+                                          )}
+
                                           {aiReview.remediation && (
                                             <div className="ai-remediation-note">
-                                              <span>REMEDIATION NOTES</span>
+                                              <span>IMPLEMENTATION GUIDANCE</span>
                                               {aiReview.remediation}
                                             </div>
                                           )}
@@ -641,13 +778,13 @@ function App() {
                                             <div className="patch-validation-bar">
                                               <div className="validation-badges">
                                                 <span className={`v-badge ${pv.syntax_valid ? 'v-pass' : 'v-fail'}`} title={pv.syntax_detail || ''}>
-                                                  1. Syntax: {pv.syntax_valid ? 'PASS' : 'FAIL'}
+                                                  Gate 1 · Syntax: {pv.syntax_valid ? 'PASS' : 'FAIL'}
                                                 </span>
                                                 <span className={`v-badge ${pv.security_rescan_passed ? 'v-pass' : 'v-fail'}`}>
-                                                  2. Re-Scan: {pv.security_rescan_passed ? 'PASS (0 findings)' : 'FAIL'}
+                                                  Gate 2 · Re-Scan: {pv.security_rescan_passed ? 'PASS (0)' : 'FAIL'}
                                                 </span>
                                                 <span className={`v-badge ${pv.regression_test_passed ? 'v-pass' : 'v-fail'}`} title={pv.regression_detail || ''}>
-                                                  3. Regression: {pv.regression_test_passed ? 'PASS' : 'FAIL'}
+                                                  Gate 3 · Sandbox Regression: {pv.regression_test_passed ? 'PASS' : 'FAIL'}
                                                 </span>
                                               </div>
                                               <div className="human-gate">
@@ -657,7 +794,7 @@ function App() {
                                                     checked={!!approvedPatches[findingIndex]}
                                                     onChange={(e) => setApprovedPatches((prev) => ({ ...prev, [findingIndex]: e.target.checked }))}
                                                   />
-                                                  <span>4. Human review verified</span>
+                                                  <span>Gate 4 · Human review approved</span>
                                                 </label>
                                                 <button
                                                   type="button"
@@ -673,7 +810,7 @@ function App() {
                                         </div>
                                       ) : (
                                         <div className="ai-prompt-hint">
-                                          <span>Click <strong>&ldquo;Generate &amp; Verify AI Patches&rdquo;</strong> above to produce a 4-gate verified Red/Green diff for this finding.</span>
+                                          <span>Want an automated code fix? Click <strong>&ldquo;Generate &amp; Verify AI Patches&rdquo;</strong> in Step 2 above to generate a 4-gate sandbox-tested Red/Green diff.</span>
                                         </div>
                                       )}
                                     </div>
@@ -688,8 +825,8 @@ function App() {
                   ) : (
                     <div className="empty-findings">
                       <div className="empty-icon"><Icon name="check" size={20} /></div>
-                      <strong>No security findings for the selected filter</strong>
-                      <span>Try another severity filter or scan a different target repository.</span>
+                      <strong>No findings match the current filter</strong>
+                      <span>Clear the search box or adjust severity / test-fixture filters to see all items.</span>
                     </div>
                   )}
                 </>
@@ -698,16 +835,16 @@ function App() {
                   <div className="scan-empty-art">
                     <div className="scan-center"><Icon name="shield" size={29} /></div>
                   </div>
-                  <strong>No project scanned yet</strong>
-                  <span>Select a local folder, enter a public GitHub URL, or run an authorized passive website header check above.</span>
-                  <button className="text-button" onClick={() => fileInput.current?.click()}>Choose Folder <Icon name="arrow" size={15} /></button>
+                  <strong>Ready to analyze your project</strong>
+                  <span>Use Step 1 above to select a local folder (e.g., `acikli-site`), enter a public GitHub repository URL, or inspect an authorized website.</span>
+                  <button className="text-button" onClick={() => fileInput.current?.click()}>Select Local Folder <Icon name="arrow" size={15} /></button>
                 </div>
               )}
 
               {report && (
                 <div className="panel-foot">
                   <Icon name="clock" size={14} />
-                  Last scan: {report.scanTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                  Scanned at {report.scanTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                   <span className="foot-separator">·</span>
                   {report.uploadedFiles} files ({report.scan_duration_ms ?? 0} ms)
                   <span className="foot-separator">·</span>
@@ -720,24 +857,25 @@ function App() {
               <article className="panel project-panel">
                 <div className="panel-heading compact-heading">
                   <div>
-                    <div className="panel-kicker">ACTIVE TARGET</div>
+                    <div className="panel-kicker">TARGET TELEMETRY</div>
                     <h2>{report?.project || 'No Target Selected'}</h2>
                   </div>
                   <span className={`project-status ${report ? 'status-complete' : ''}`}>
-                    <span />{report ? 'Complete' : 'Waiting'}
+                    <span />{report ? 'Analyzed' : 'Idle'}
                   </span>
                 </div>
                 {report ? (
                   <div className="project-stats">
                     <div><span>Intake Mode</span><strong>{report.intake_mode || 'local_folder'}</strong></div>
+                    <div><span>Posture Score</span><strong>{posture ? `${posture.score}/100 (${posture.grade})` : 'N/A'}</strong></div>
                     <div><span>Files Analyzed</span><strong>{report.files_scanned}</strong></div>
-                    <div><span>Scan Duration</span><strong>{report.scan_duration_ms ?? 0} ms</strong></div>
-                    <div><span>Dependencies</span><strong>{dependencies.length}</strong></div>
+                    <div><span>Static Scan Time</span><strong>{report.scan_duration_ms ?? 0} ms</strong></div>
+                    <div><span>Declared Packages</span><strong>{dependencies.length}</strong></div>
                   </div>
                 ) : (
                   <div className="project-placeholder">
                     <Icon name="folder" size={17} />
-                    <span>Target telemetry appears after the first scan.</span>
+                    <span>Target telemetry and posture score appear after scanning.</span>
                   </div>
                 )}
               </article>
@@ -745,10 +883,10 @@ function App() {
               <article className="panel dependencies-panel" id="dependencies">
                 <div className="panel-heading compact-heading">
                   <div>
-                    <div className="panel-kicker">SUPPLY CHAIN (OSV.DEV)</div>
+                    <div className="panel-kicker">SUPPLY-CHAIN AUDIT (GOOGLE OSV.DEV)</div>
                     <h2>Dependencies &amp; CVEs</h2>
                   </div>
-                  <span className="inventory-badge">{report?.online_lookup ? 'OSV ACTIVE' : 'INVENTORY'}</span>
+                  <span className="inventory-badge">{report?.online_lookup ? 'OSV VERIFIED' : 'INVENTORY'}</span>
                 </div>
 
                 {dependencies.length ? (
@@ -784,7 +922,7 @@ function App() {
                             <div className="dep-details">
                               {dependency.latest_version && (
                                 <div className="dep-meta-line">
-                                  Latest Registry Version: <code>{dependency.latest_version}</code> ({dependency.version_status === 'update_available' ? 'Update Available' : 'Current'})
+                                  Latest Registry Version: <code>{dependency.latest_version}</code> ({dependency.version_status === 'update_available' ? 'Upgrade Available' : 'Up-to-date'})
                                 </div>
                               )}
                               {dependency.advisories?.length ? (
@@ -797,18 +935,18 @@ function App() {
                                     )}
                                     <p>{advisory.summary}</p>
                                     {advisory.fixed_versions?.length > 0 && (
-                                      <p className="fixed-ver">Fixed version(s): <strong>{advisory.fixed_versions.join(', ')}</strong></p>
+                                      <p className="fixed-ver">Patched in version(s): <strong>{advisory.fixed_versions.join(', ')}</strong></p>
                                     )}
                                   </div>
                                 ))
                               ) : (
-                                <div className="dep-clean-note">No known OSV advisories found for this pinned version.</div>
+                                <div className="dep-clean-note">No known OSV advisories found for this exact pinned version.</div>
                               )}
                               {aiDep && (
                                 <div className="ai-dependency-review">
-                                  <strong>DeepSeek Advisory Guidance</strong>
+                                  <strong>DeepSeek Upgrade Guidance</strong>
                                   <p>{aiDep.explanation}</p>
-                                  {aiDep.remediation && <div><span>RECOMMENDED ACTION:</span> {aiDep.remediation}</div>}
+                                  {aiDep.remediation && <div><span>ACTION:</span> {aiDep.remediation}</div>}
                                 </div>
                               )}
                             </div>
@@ -819,7 +957,7 @@ function App() {
                   </div>
                 ) : (
                   <div className="dependency-empty">
-                    {report ? 'No supported dependency manifest found.' : 'No dependency inventory yet.'}
+                    {report ? 'No supported dependency manifest found.' : 'Scan a repository to audit npm & PyPI packages.'}
                   </div>
                 )}
               </article>
@@ -827,8 +965,8 @@ function App() {
           </section>
 
           <footer className="page-footer">
-            <span>AICODESHIELD v0.3 <span className="footer-separator">/</span> SE 401 CAPSTONE PROJECT</span>
-            <span>Multi-Line &amp; Cross-File AST Taint · 4-Gate Patch Regression · SARIF 2.1.0 CI Export</span>
+            <span>AICODESHIELD v0.3 <span className="footer-separator">/</span> SE 401 GRADUATION PROJECT</span>
+            <span>OWASP Top 10 &amp; NIST SSDF Mapped · 4-Gate Isolated Sandbox · SARIF 2.1.0 CI Ready</span>
           </footer>
         </div>
       </main>
