@@ -3,12 +3,14 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import subprocess
 import time
 import zipfile
+from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 from .compliance import compute_posture_score, enrich_finding
@@ -32,6 +34,30 @@ GITHUB_URL_PATTERN = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]{1,100})/([A-Za-z0-9_.-]{1,100})(?:/(?:tree|commit)/([A-Za-z0-9_./-]{1,120}))?/?$"
 )
 INLINE_DOM_SINK_PATTERN = re.compile(r"(?:\.\s*(?:innerHTML|outerHTML)\s*=|\bdocument\.write\s*\(|\beval\s*\()")
+ADMIN_SENSITIVE_PATH_PATTERN = re.compile(
+    r"(?i)(?:/(?:wp-admin|wp-login\.php|administrator|admin(?:/|-|_|\b)|phpmyadmin|pma|cpanel|webmail|plesk|"
+    r"swagger(?:-ui)?|api-docs|graphql|graphiql|actuator|debug|console|server-status|elmah\.axd|"
+    r"\.env|\.git(?:/config)?|config\.php|backup\.zip|db\.sql)\b)"
+)
+VERSION_BANNER_PATTERN = re.compile(r"(?i)\b(?:apache|nginx|iis|litespeed|php|openssl|express|aspnet|jetty|tomcat|gunicorn|werkzeug|uvicorn)[/ ]\d")
+META_GENERATOR_PATTERN = re.compile(r'(?i)<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']{1,120})["\']')
+INSECURE_FORM_ACTION_PATTERN = re.compile(r'(?i)<form[^>]+action=["\'](http://[^"\']+)["\']')
+POST_FORM_PATTERN = re.compile(r'(?is)<form\b[^>]*method=["\']post["\'][^>]*>(.*?)</form>')
+FILE_INPUT_PATTERN = re.compile(r'(?i)<input\b[^>]*type=["\']file["\'][^>]*>')
+MIXED_CONTENT_PATTERN = re.compile(r'(?i)<(?:script|iframe|link|object)\b[^>]+(?:src|href)=["\'](http://[^"\']+)["\']')
+SOURCEMAP_PATTERN = re.compile(r"(?i)(?:sourceMappingURL=\S+\.map\b|['\"][^'\"]+\.js\.map['\"])")
+
+
+def normalize_website_url(raw_url: str) -> str:
+    """Allow bare domain inputs like 'taylanhomes.com' by normalizing to 'https://taylanhomes.com'."""
+    if not isinstance(raw_url, str):
+        raise ValueError("Provide a valid website domain or HTTPS URL.")
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("Provide a valid website domain or HTTPS URL.")
+    if "://" not in cleaned and not cleaned.startswith("//"):
+        cleaned = "https://" + cleaned
+    return cleaned
 
 
 def _is_forbidden_ip(ip_str: str) -> bool:
@@ -181,6 +207,10 @@ def fetch_github_repository(repo_url: str) -> tuple[str, list[dict], dict]:
     if not isinstance(repo_url, str):
         raise ValueError("GitHub repository URL must be a string.")
     cleaned = repo_url.strip()
+    if cleaned.startswith("github.com/"):
+        cleaned = "https://" + cleaned
+    elif re.fullmatch(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", cleaned):
+        cleaned = "https://github.com/" + cleaned
     if cleaned.endswith(".git"):
         cleaned = cleaned[:-4]
     match = GITHUB_URL_PATTERN.fullmatch(cleaned)
@@ -261,23 +291,72 @@ def fetch_github_repository(repo_url: str) -> tuple[str, list[dict], dict]:
     return f"{owner}/{repo}", files, metadata
 
 
+def _inspect_tls_certificate(hostname: str, port: int = 443) -> dict:
+    """Read-only TLS handshake inspection for protocol version, cipher suite, and certificate expiration."""
+    info = {"tls_version": None, "cipher": None, "days_remaining": None, "issuer": None, "error": None}
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((hostname, port), timeout=5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
+                info["tls_version"] = ssock.version()
+                cipher = ssock.cipher()
+                if cipher:
+                    info["cipher"] = cipher[0]
+                cert = ssock.getpeercert() or {}
+                not_after = cert.get("notAfter")
+                if isinstance(not_after, str):
+                    exp_dt = datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                    info["days_remaining"] = (exp_dt - datetime.now(timezone.utc)).days
+    except Exception as exc:
+        info["error"] = str(exc)[:160]
+    return info
+
+
+def _fetch_optional_well_known(base_origin: str, path: str, allowed_hosts: set[str]) -> tuple[int | None, str]:
+    url = urljoin(base_origin.rstrip("/") + "/", path.lstrip("/"))
+    req = Request(
+        url,
+        headers={"User-Agent": "AICodeShield-SecurityAuditor/0.3 (Read-Only Surface Audit)"},
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=5) as resp:
+            final_host = (urlsplit(resp.geturl()).hostname or "").lower()
+            if final_host and final_host in allowed_hosts:
+                data = _read_bounded_bytes(resp, 64 * 1024).decode("utf-8", errors="replace")
+                return getattr(resp, "status", 200), data
+    except HTTPError as exc:
+        code = exc.code
+        exc.close()
+        return code, ""
+    except (URLError, TimeoutError, OSError, ValueError):
+        return None, ""
+    return None, ""
+
+
 def inspect_website_passive(target_url: str, authorized: bool = False, allowed_hosts: list[str] | None = None) -> dict:
-    """Perform strictly passive, single-GET HTTP header and response security inspection on an authorized target."""
+    """Perform non-destructive, read-only multi-surface website security assessment on an authorized target."""
     if authorized is not True:
         raise ValueError("Explicit authorization confirmation is required before inspecting a website URL.")
-    if not isinstance(target_url, str) or not target_url.strip():
-        raise ValueError("Provide a valid HTTPS website URL.")
+    normalized_url = normalize_website_url(target_url)
 
-    parsed = urlsplit(target_url.strip())
+    parsed = urlsplit(normalized_url)
     host = (parsed.hostname or "").strip().lower()
-    effective_allowlist = set(allowed_hosts) if allowed_hosts else ({host} if host else set())
-    validated_host, resolved_ips = validate_safe_public_url(target_url.strip(), allowed_hosts=effective_allowlist)
+    effective_allowlist = {h.strip().lower() for h in allowed_hosts if h.strip()} if allowed_hosts else ({host} if host else set())
+    if host.startswith("www."):
+        effective_allowlist.add(host[4:])
+    elif host:
+        effective_allowlist.add(f"www.{host}")
+
+    validated_host, resolved_ips = validate_safe_public_url(normalized_url, allowed_hosts=effective_allowlist)
 
     started = time.perf_counter()
+    tls_info = _inspect_tls_certificate(validated_host, parsed.port or 443)
+
     req = Request(
-        target_url.strip(),
+        normalized_url,
         headers={
-            "User-Agent": "AICodeShield-PassiveInspector/0.2 (Non-Intrusive Header Check)",
+            "User-Agent": "AICodeShield-SecurityAuditor/0.3 (Non-Destructive Security Assessment)",
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
         },
         method="GET",
@@ -286,41 +365,63 @@ def inspect_website_passive(target_url: str, authorized: bool = False, allowed_h
         with urlopen(req, timeout=NETWORK_TIMEOUT_SECONDS) as response:
             final_url = response.geturl()
             final_host = (urlsplit(final_url).hostname or "").lower()
-            validate_safe_public_url(final_url, allowed_hosts={validated_host, final_host})
+            validate_safe_public_url(final_url, allowed_hosts=effective_allowlist | {final_host})
             status_code = getattr(response, "status", 200)
             raw_headers = dict(response.headers.items())
             set_cookies = response.headers.get_all("Set-Cookie") or []
             body_bytes = _read_bounded_bytes(response, MAX_WEB_RESPONSE_BYTES)
     except HTTPError as exc:
+        final_url = normalized_url
+        final_host = validated_host
         status_code = exc.code
         raw_headers = dict(exc.headers.items()) if exc.headers else {}
         set_cookies = exc.headers.get_all("Set-Cookie") if exc.headers else []
         body_bytes = b""
         exc.close()
     except (URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError("Passive website inspection failed or timed out.") from exc
+        raise RuntimeError(f"Website security inspection could not reach '{validated_host}' or timed out.") from exc
+
+    origin_base = f"https://{final_host}"
+    allowed_set = effective_allowlist | {final_host}
+    robots_status, robots_text = _fetch_optional_well_known(origin_base, "/robots.txt", allowed_set)
+    sec_status, sec_text = _fetch_optional_well_known(origin_base, "/.well-known/security.txt", allowed_set)
+    security_txt_found = (sec_status == 200 and "contact:" in sec_text.lower())
 
     body_text = body_bytes.decode("utf-8", errors="replace")
-    findings = [enrich_finding(f) for f in evaluate_passive_web_response(target_url.strip(), raw_headers, set_cookies, body_text)]
+    raw_findings = evaluate_passive_web_response(
+        normalized_url,
+        raw_headers,
+        set_cookies,
+        body_text,
+        extended_surface=True,
+        tls_info=tls_info,
+        robots_text=robots_text if robots_status == 200 else "",
+        security_txt_found=security_txt_found,
+    )
+    findings = [enrich_finding(f) for f in raw_findings]
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 
     return {
         "scanner_version": "0.3.0",
         "project": validated_host,
-        "intake_mode": "passive_website_inspection",
-        "files_scanned": 1,
+        "intake_mode": "website_security_audit",
+        "files_scanned": 3,
         "scan_duration_ms": duration_ms,
         "posture": compute_posture_score(findings, []),
         "findings": findings,
         "dependencies": [],
-        "dependency_check_status": "not_applicable_for_passive_website_inspection",
+        "dependency_check_status": "not_applicable_for_website_audit",
         "passive_inspection": {
-            "mode": "passive_single_get_only",
+            "mode": "non_destructive_multi_surface_audit",
             "authorized_by_user": True,
-            "target_url": target_url.strip(),
+            "target_url": normalized_url,
+            "final_url": final_url,
             "validated_host": validated_host,
             "resolved_public_ips": resolved_ips,
             "http_status": status_code,
+            "tls": tls_info,
+            "robots_txt_checked": robots_status == 200,
+            "security_txt_present": security_txt_found,
             "active_payloads_sent": 0,
         },
     }
@@ -331,8 +432,13 @@ def evaluate_passive_web_response(
     headers: dict[str, str],
     set_cookies: list[str] | None = None,
     body_text: str = "",
+    *,
+    extended_surface: bool = False,
+    tls_info: dict | None = None,
+    robots_text: str = "",
+    security_txt_found: bool | None = None,
 ) -> list[dict]:
-    """Deterministic passive evaluation of HTTP security headers, cookies, rate-limit indicators, and DOM sinks."""
+    """Deterministic evaluation of HTTP security headers, TLS, admin exposure, CORS, forms, cookies, and DOM sinks."""
     lower_headers = {k.lower(): v for k, v in headers.items()}
     findings = []
 
@@ -346,7 +452,7 @@ def evaluate_passive_web_response(
             "file": target_url,
             "line": 1,
             "evidence": "HTTP response headers lack Content-Security-Policy",
-            "remediation": "Configure a restrictive Content-Security-Policy header (e.g. default-src 'self'; object-src 'none') to mitigate XSS impact.",
+            "remediation": "Configure a restrictive Content-Security-Policy header (e.g. default-src 'self'; object-src 'none'; frame-ancestors 'none') to mitigate XSS and framing attacks.",
         })
 
     if lower_headers.get("x-content-type-options", "").strip().lower() != "nosniff":
@@ -359,7 +465,7 @@ def evaluate_passive_web_response(
             "file": target_url,
             "line": 1,
             "evidence": f"X-Content-Type-Options: {lower_headers.get('x-content-type-options', '<absent>')}",
-            "remediation": "Add 'X-Content-Type-Options: nosniff' to prevent MIME-sniffing attacks.",
+            "remediation": "Add 'X-Content-Type-Options: nosniff' to prevent browser MIME-sniffing attacks.",
         })
 
     if target_url.startswith("https://") and "strict-transport-security" not in lower_headers:
@@ -372,7 +478,7 @@ def evaluate_passive_web_response(
             "file": target_url,
             "line": 1,
             "evidence": "HTTPS response lacks Strict-Transport-Security header",
-            "remediation": "Return 'Strict-Transport-Security: max-age=31536000; includeSubDomains' on HTTPS responses.",
+            "remediation": "Return 'Strict-Transport-Security: max-age=31536000; includeSubDomains; preload' on all HTTPS responses.",
         })
 
     rate_headers = ("ratelimit-limit", "x-ratelimit-limit", "x-rate-limit-limit", "retry-after")
@@ -409,7 +515,7 @@ def evaluate_passive_web_response(
                 "remediation": "Set HttpOnly, Secure, and SameSite=Lax (or Strict) on session and authentication cookies.",
             })
 
-    for line_no, line in enumerate(body_text.splitlines()[:500], start=1):
+    for line_no, line in enumerate(body_text.splitlines()[:800], start=1):
         if INLINE_DOM_SINK_PATTERN.search(line):
             findings.append({
                 "rule_id": "WEB006",
@@ -423,5 +529,193 @@ def evaluate_passive_web_response(
                 "remediation": "Avoid inline innerHTML/document.write/eval in page scripts; use textContent or sanitized templates.",
             })
             break
+
+    if not extended_surface:
+        return findings
+
+    # --- EXTENDED 14-POINT MULTI-SURFACE WEBSITE PROTECTION AUDIT (WEB007–WEB014) ---
+
+    # WEB007: TLS Protocol & Certificate Expiration Hygiene
+    if isinstance(tls_info, dict):
+        tls_ver = tls_info.get("tls_version") or ""
+        days_rem = tls_info.get("days_remaining")
+        if tls_ver in {"TLSv1", "TLSv1.1", "SSLv3"}:
+            findings.append({
+                "rule_id": "WEB007",
+                "cwe": "CWE-326",
+                "title": f"Deprecated TLS protocol negotiated ({tls_ver})",
+                "severity": "high",
+                "confidence": "high",
+                "file": target_url,
+                "line": 1,
+                "evidence": f"TLS handshake negotiated legacy protocol {tls_ver} (cipher: {tls_info.get('cipher')})",
+                "remediation": "Disable TLS 1.0/1.1 on the web server or CDN and enforce TLS 1.2+ (prefer TLS 1.3).",
+            })
+        elif isinstance(days_rem, int) and days_rem < 14:
+            findings.append({
+                "rule_id": "WEB007",
+                "cwe": "CWE-298",
+                "title": f"TLS certificate expiring soon ({days_rem} days remaining)",
+                "severity": "medium",
+                "confidence": "high",
+                "file": target_url,
+                "line": 1,
+                "evidence": f"TLS certificate expires in {days_rem} days (protocol: {tls_ver})",
+                "remediation": "Renew the TLS certificate immediately and enable automated ACME/Let's Encrypt renewal.",
+            })
+
+    # WEB008: Server / Framework / CMS Version Fingerprinting Disclosure (What to hide!)
+    leaked_banners = []
+    for hdr_name in ("server", "x-powered-By", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version", "x-generator"):
+        val = lower_headers.get(hdr_name.lower())
+        if val and (VERSION_BANNER_PATTERN.search(val) or hdr_name.lower() != "server"):
+            if f"{hdr_name}: {val}" not in leaked_banners:
+                leaked_banners.append(f"{hdr_name}: {val}")
+    gen_match = META_GENERATOR_PATTERN.search(body_text[:15000])
+    if gen_match:
+        leaked_banners.append(f"<meta generator='{gen_match.group(1)[:60]}'>")
+    if leaked_banners:
+        findings.append({
+            "rule_id": "WEB008",
+            "cwe": "CWE-200",
+            "title": "Server or CMS technology version disclosed in headers/HTML",
+            "severity": "low",
+            "confidence": "high",
+            "file": target_url,
+            "line": 1,
+            "evidence": "; ".join(leaked_banners)[:220],
+            "remediation": "Hide exact version numbers and technology headers (disable 'server_tokens' in Nginx, 'ServerTokens Prod' in Apache, 'app.disable(\"x-powered-by\")' in Express, and remove CMS generator meta tags).",
+        })
+
+    # WEB009: Admin Panel, Login, Debug, or Sensitive Path Exposure in HTML or robots.txt
+    exposed_paths = []
+    for m in ADMIN_SENSITIVE_PATH_PATTERN.finditer(body_text[:100000]):
+        tok = m.group(0)
+        if tok.lower() not in [x.lower() for x in exposed_paths]:
+            exposed_paths.append(tok)
+    for m in ADMIN_SENSITIVE_PATH_PATTERN.finditer(robots_text[:30000]):
+        tok = f"robots.txt -> {m.group(0)}"
+        if tok.lower() not in [x.lower() for x in exposed_paths]:
+            exposed_paths.append(tok)
+    if exposed_paths:
+        findings.append({
+            "rule_id": "WEB009",
+            "cwe": "CWE-200",
+            "title": "Admin panel, login, or sensitive management paths publicly discoverable",
+            "severity": "medium",
+            "confidence": "medium",
+            "file": target_url,
+            "line": 1,
+            "evidence": f"Publicly referenced admin/sensitive paths: {', '.join(exposed_paths[:6])}",
+            "remediation": "Do NOT list secret admin panels in robots.txt (attackers read robots.txt first). Move admin portals behind a VPN/IP allowlist or non-standard subdomain, enforce MFA + strict login rate limiting, and block /.env, /.git, and /swagger from public access.",
+        })
+
+    # WEB010: Permissive CORS Configuration
+    acao = lower_headers.get("access-control-allow-origin", "").strip()
+    acac = lower_headers.get("access-control-allow-credentials", "").strip().lower()
+    if acao == "*" and acac == "true":
+        findings.append({
+            "rule_id": "WEB010",
+            "cwe": "CWE-942",
+            "title": "Critical CORS misconfiguration (wildcard origin with credentials)",
+            "severity": "high",
+            "confidence": "high",
+            "file": target_url,
+            "line": 1,
+            "evidence": "Access-Control-Allow-Origin: * combined with Access-Control-Allow-Credentials: true",
+            "remediation": "Never combine wildcard CORS origins with credentials; validate Origin against an explicit trusted domain allowlist.",
+        })
+    elif acao == "*":
+        findings.append({
+            "rule_id": "WEB010",
+            "cwe": "CWE-942",
+            "title": "Wildcard CORS policy (Access-Control-Allow-Origin: *)",
+            "severity": "low",
+            "confidence": "medium",
+            "file": target_url,
+            "line": 1,
+            "evidence": "Access-Control-Allow-Origin: *",
+            "remediation": "Restrict Access-Control-Allow-Origin to trusted frontend origins unless this endpoint intentionally serves public unauthenticated data.",
+        })
+
+    # WEB011: Clickjacking / UI Redressing Protection
+    csp_val = lower_headers.get("content-security-policy", "").lower()
+    xfo_val = lower_headers.get("x-frame-options", "").strip().upper()
+    if "frame-ancestors" not in csp_val and xfo_val not in {"DENY", "SAMEORIGIN"}:
+        findings.append({
+            "rule_id": "WEB011",
+            "cwe": "CWE-1021",
+            "title": "Missing Clickjacking protection (X-Frame-Options / frame-ancestors)",
+            "severity": "medium",
+            "confidence": "high",
+            "file": target_url,
+            "line": 1,
+            "evidence": f"X-Frame-Options={xfo_val or '<absent>'} and no CSP frame-ancestors directive",
+            "remediation": "Set 'X-Frame-Options: DENY' (or SAMEORIGIN) and CSP \"frame-ancestors 'self'\" so attackers cannot embed admin or account pages inside invisible iframes.",
+        })
+
+    # WEB012: Referrer-Policy & Permissions-Policy Browser Hardening
+    missing_privacy_hdrs = [
+        h for h in ("referrer-policy", "permissions-policy") if h not in lower_headers
+    ]
+    if missing_privacy_hdrs:
+        findings.append({
+            "rule_id": "WEB012",
+            "cwe": "CWE-693",
+            "title": f"Missing browser privacy/feature headers ({', '.join(missing_privacy_hdrs)})",
+            "severity": "low",
+            "confidence": "high",
+            "file": target_url,
+            "line": 1,
+            "evidence": f"Absent headers: {', '.join(missing_privacy_hdrs)}",
+            "remediation": "Add 'Referrer-Policy: strict-origin-when-cross-origin' (prevents URL token leakage) and 'Permissions-Policy: camera=(), microphone=(), geolocation=()' to lock down unused browser APIs.",
+        })
+
+    # WEB013: Forms, File Uploads, Mixed Content & Exposed Source Maps
+    surface_issues = []
+    http_form = INSECURE_FORM_ACTION_PATTERN.search(body_text[:100000])
+    if http_form:
+        surface_issues.append(f"Form submits over cleartext HTTP ({http_form.group(1)[:60]})")
+    for pm in POST_FORM_PATTERN.finditer(body_text[:100000]):
+        form_inner = pm.group(1).lower()
+        if not any(tok in form_inner for tok in ("csrf", "_token", "authenticity_token", "__requestverificationtoken")):
+            surface_issues.append("POST <form> lacks visible anti-CSRF hidden token field")
+            break
+    for fm in FILE_INPUT_PATTERN.finditer(body_text[:100000]):
+        if "accept=" not in fm.group(0).lower():
+            surface_issues.append("File upload <input type='file'> lacks 'accept' extension restriction")
+            break
+    mixed = MIXED_CONTENT_PATTERN.search(body_text[:100000])
+    if mixed:
+        surface_issues.append(f"Mixed-content HTTP resource ({mixed.group(1)[:60]})")
+    if SOURCEMAP_PATTERN.search(body_text[:100000]):
+        surface_issues.append("JavaScript source map (.js.map) exposed in production HTML (reveals unminified client code)")
+
+    if surface_issues:
+        findings.append({
+            "rule_id": "WEB013",
+            "cwe": "CWE-352",
+            "title": "Client-side form, file-upload, mixed-content, or source-map exposure",
+            "severity": "medium",
+            "confidence": "medium",
+            "file": target_url,
+            "line": 1,
+            "evidence": "; ".join(surface_issues)[:240],
+            "remediation": "Enforce HTTPS on all forms/scripts, include anti-CSRF tokens on state-changing POST forms, restrict file-upload MIME types & prevent server file overwrite, and omit .js.map files from production builds.",
+        })
+
+    # WEB014: RFC 9116 security.txt Disclosure Policy
+    if security_txt_found is False:
+        findings.append({
+            "rule_id": "WEB014",
+            "cwe": "CWE-1059",
+            "title": "Informational: No /.well-known/security.txt disclosure policy published",
+            "severity": "info",
+            "confidence": "high",
+            "file": f"{target_url.rstrip('/')}/.well-known/security.txt",
+            "line": 1,
+            "evidence": "/.well-known/security.txt returned 404 or lacked Contact directive (RFC 9116)",
+            "remediation": "Publish a /.well-known/security.txt file with security contact details so researchers can report vulnerabilities responsibly.",
+        })
 
     return findings

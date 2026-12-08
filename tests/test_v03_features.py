@@ -1,8 +1,9 @@
 import json
 import unittest
 
+from aicodeshield.ai_remediation import _fallback_hardened_snippet
 from aicodeshield.compliance import build_markdown_audit_report, classify_file_scope
-from aicodeshield.intake import evaluate_passive_web_response
+from aicodeshield.intake import evaluate_passive_web_response, normalize_website_url
 from aicodeshield.patch_verifier import verify_patch_candidate
 from aicodeshield.sarif_export import build_sarif_report, validate_sarif_structure
 from aicodeshield.scanner import redact_line_secrets, scan_sources
@@ -215,6 +216,107 @@ class Cycle3FeatureTests(unittest.TestCase):
         self.assertIn("# AICodeShield Executive Security Audit Report", md)
         self.assertIn("A03:2021 Injection", md)
         self.assertIn("PW.5.1", md)
+
+    def test_bare_domain_normalization_and_14_point_website_audit(self):
+        self.assertEqual("https://taylanhomes.com", normalize_website_url("taylanhomes.com"))
+        self.assertEqual("https://taylanhomes.com/listings", normalize_website_url("taylanhomes.com/listings"))
+
+        findings = evaluate_passive_web_response(
+            "https://taylanhomes.com",
+            headers={
+                "Server": "nginx/1.18.0",
+                "X-Powered-By": "PHP/8.1.2",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Credentials": "true",
+            },
+            set_cookies=["sessionid=abc123; Path=/"],
+            body_text=(
+                '<html><body>'
+                '<a href="/admin/login">Admin Panel</a>'
+                '<form method="POST" action="http://taylanhomes.com/upload">'
+                '<input type="file" name="doc">'
+                '</form>'
+                '<script src="http://cdn.example.com/app.js"></script>'
+                '//# sourceMappingURL=bundle.js.map'
+                '</body></html>'
+            ),
+            extended_surface=True,
+            tls_info={"tls_version": "TLSv1.1", "cipher": "ECDHE-RSA-AES128-SHA", "days_remaining": 7},
+            robots_text="User-agent: *\nDisallow: /wp-admin/\nDisallow: /.env\n",
+            security_txt_found=False,
+        )
+        rule_ids = {f["rule_id"] for f in findings}
+        for expected in ("WEB001", "WEB002", "WEB003", "WEB004", "WEB005", "WEB007", "WEB008", "WEB009", "WEB010", "WEB011", "WEB012", "WEB013", "WEB014"):
+            self.assertIn(expected, rule_ids)
+
+    def test_multilanguage_dll_injection_file_overwrite_and_admin_exposure(self):
+        report = scan_sources("polyglot-security", [
+            {
+                "path": "uploader.py",
+                "content": (
+                    "import ctypes\n"
+                    "def save_upload(filename, content):\n"
+                    "    with open('/var/uploads/' + filename, 'wb') as f:\n"
+                    "        f.write(content)\n"
+                    "def load_plugin(plugin_name):\n"
+                    "    return ctypes.WinDLL(plugin_name)\n"
+                    "@app.route('/admin/users')\n"
+                    "def list_all_users():\n"
+                    "    return {'users': []}\n"
+                ),
+            },
+            {
+                "path": "server.js",
+                "content": (
+                    "const fs = require('fs');\n"
+                    "app.post('/admin/upload', (req, res) => {\n"
+                    "  fs.writeFileSync(`/srv/files/${req.body.name}`, req.body.data);\n"
+                    "});\n"
+                ),
+            },
+            {
+                "path": "FileController.java",
+                "content": (
+                    "public class FileController {\n"
+                    "  @PostMapping(\"/admin/overwrite\")\n"
+                    "  public void upload(String userPath, byte[] data, java.sql.Statement stmt, String id) throws Exception {\n"
+                    "    System.loadLibrary(userPath);\n"
+                    "    FileOutputStream fos = new FileOutputStream(userPath);\n"
+                    "    fos.write(data);\n"
+                    "    stmt.executeQuery(\"SELECT * FROM accounts WHERE id = \" + id);\n"
+                    "  }\n"
+                    "}\n"
+                ),
+            },
+            {
+                "path": "plugin_loader.cpp",
+                "content": (
+                    "#include <windows.h>\n"
+                    "void loadMod(const char* dllName) {\n"
+                    "  HMODULE h = LoadLibraryA(dllName);\n"
+                    "}\n"
+                ),
+            },
+        ])
+        found_rules = {f["rule_id"] for f in report["findings"]}
+        for expected_rule in ("PY007", "PY008", "PY009", "JS006", "JS007", "JAVA001", "JAVA002", "JAVA005", "JAVA006", "CPP001"):
+            self.assertIn(expected_rule, found_rules)
+
+        # Verify 4-gate patch verification works for Java & C++ hardened patches and rejects vulnerable Java patches
+        java_good = verify_patch_candidate(
+            "FileController.java",
+            _fallback_hardened_snippet({"rule_id": "JAVA001", "file": "FileController.java"}),
+            rule_id="JAVA001",
+        )
+        self.assertTrue(java_good["accepted_for_review"])
+
+        java_bad = verify_patch_candidate(
+            "FileController.java",
+            "FileOutputStream fos = new FileOutputStream(userPath);",
+            rule_id="JAVA001",
+        )
+        self.assertFalse(java_bad["security_rescan_passed"])
+        self.assertIn("JAVA001", java_bad["residual_findings"])
 
 
 if __name__ == "__main__":

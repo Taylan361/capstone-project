@@ -253,6 +253,206 @@ RULE_ENRICHMENT = {
             "3. Impact: Client-side script execution in victim's browser origin.",
         ],
     },
+    "WEB007": {
+        "owasp": "A02:2021 Cryptographic Failures",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Legacy TLS protocols (TLS 1.0/1.1) or expiring certificates weaken transport encryption or cause browser security lockouts.",
+        "attack_flow": [
+            "1. Entry: Client negotiates HTTPS handshake with the web server.",
+            "2. Sink: Server accepts deprecated cipher/protocol or near-expired X.509 certificate.",
+            "3. Impact: Downgrade interception risk or service trust failure.",
+        ],
+    },
+    "WEB008": {
+        "owasp": "A05:2021 Security Misconfiguration",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Exposing exact Server, X-Powered-By, or CMS version banners lets automated scanners map your server directly to known version-specific CVEs.",
+        "attack_flow": [
+            "1. Entry: Anyone requests a public page and reads HTTP response headers/meta tags.",
+            "2. Sink: Server leaks exact software version (e.g. nginx/1.x, PHP/8.x, Express, WordPress).",
+            "3. Impact: Accelerates targeted exploit selection against your backend stack.",
+        ],
+    },
+    "WEB009": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Publicly linking or listing /admin, /wp-admin, /phpmyadmin, /swagger, /.env, or /.git in HTML or robots.txt tells attackers exactly where management portals live.",
+        "attack_flow": [
+            "1. Entry: Attacker inspects robots.txt or page HTML for Disallow/href admin paths.",
+            "2. Sink: Management login, API console, or config path is reachable from the public internet.",
+            "3. Impact: Credential brute-forcing, admin takeover, or configuration/secret disclosure.",
+        ],
+    },
+    "WEB010": {
+        "owasp": "A05:2021 Security Misconfiguration",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Wildcard CORS headers (Access-Control-Allow-Origin: *)—especially with credentials—allow malicious third-party websites to read API responses from a victim's browser.",
+        "attack_flow": [
+            "1. Entry: Victim visits an attacker-controlled website while logged into your app.",
+            "2. Sink: Browser permits cross-origin fetch() reading because CORS allows '*'.",
+            "3. Impact: Cross-origin data theft of sensitive API responses.",
+        ],
+    },
+    "WEB011": {
+        "owasp": "A05:2021 Security Misconfiguration",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Without X-Frame-Options or CSP frame-ancestors, an attacker can embed your site or admin panel inside a transparent iframe to trick users into clicking hidden buttons.",
+        "attack_flow": [
+            "1. Entry: Attacker embeds target page inside an invisible <iframe> overlay.",
+            "2. Sink: Browser renders framed page because framing restrictions are absent.",
+            "3. Impact: Clickjacking / unauthorized account or admin actions.",
+        ],
+    },
+    "WEB012": {
+        "owasp": "A05:2021 Security Misconfiguration",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Missing Referrer-Policy can leak sensitive URL tokens to external links, and missing Permissions-Policy leaves browser hardware APIs (camera/mic/geolocation) unrestricted.",
+        "attack_flow": [
+            "1. Entry: User clicks an outbound link or third-party widget loads on the page.",
+            "2. Sink: Browser sends full URL in Referer header or permits sensitive Web APIs.",
+            "3. Impact: Session/reset token leakage or unauthorized browser feature access.",
+        ],
+    },
+    "WEB013": {
+        "owasp": "A04:2021 Insecure Design",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "POST forms without anti-CSRF tokens, unrestricted file-upload inputs, mixed HTTP assets, or exposed .js.map source maps expose users and server storage to tampering.",
+        "attack_flow": [
+            "1. Entry: Attacker triggers cross-site POST, uploads dangerous file type, or downloads .js.map.",
+            "2. Sink: Form/asset lacks CSRF token, file type guard, HTTPS transport, or build stripping.",
+            "3. Impact: CSRF state forgery, malicious file upload/overwrite, or full frontend source exposure.",
+        ],
+    },
+    "WEB014": {
+        "owasp": "A05:2021 Security Misconfiguration",
+        "nist_ssdf": "RV.1.1",
+        "why_dangerous": "Informational: publishing /.well-known/security.txt (RFC 9116) gives security researchers an official channel to report vulnerabilities privately.",
+        "attack_flow": [
+            "1. Observation: /.well-known/security.txt is not published on this domain.",
+            "2. Context: Informational best practice, not an exploitable vulnerability.",
+            "3. Action: Add Contact and Expires fields in /.well-known/security.txt.",
+        ],
+    },
+    "PY007": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "Opening a file in write/append mode using a dynamic or user-controlled path enables Path Traversal ('../../') and arbitrary file overwrite on the server.",
+        "attack_flow": [
+            "1. Entry: User supplies '../server.py' or '../.ssh/authorized_keys' in filename input.",
+            "2. Sink: open(path, 'w') or Path.write_bytes() overwrites the target filesystem path.",
+            "3. Impact: Critical system/application file overwrite, data loss, or RCE.",
+        ],
+    },
+    "JS006": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "Passing unvalidated paths to Node.js fs.writeFile/createWriteStream lets attackers escape the upload folder and overwrite arbitrary server files.",
+        "attack_flow": [
+            "1. Entry: Request parameter contains traversal sequences ('../../package.json').",
+            "2. Sink: fs.writeFile() writes attacker content to the unvalidated path.",
+            "3. Impact: Arbitrary file overwrite and code execution.",
+        ],
+    },
+    "JAVA001": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "Constructing Java FileOutputStream, FileWriter, Files.write, or MultipartFile.transferTo with an unvalidated path allows arbitrary file overwrite (Path Traversal).",
+        "attack_flow": [
+            "1. Entry: Attacker uploads file or passes '../webapps/ROOT/shell.jsp' as filename.",
+            "2. Sink: Java FileOutputStream / Files.write overwrites target file on disk.",
+            "3. Impact: Arbitrary server file overwrite, configuration tampering, or web-shell RCE.",
+        ],
+    },
+    "JAVA002": {
+        "owasp": "A03:2021 Injection",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "Concatenating user strings inside Java JDBC executeQuery/prepareStatement allows attackers to inject arbitrary SQL commands.",
+        "attack_flow": [
+            "1. Entry: Untrusted parameter contains SQL operators.",
+            "2. Sink: JDBC Statement executes concatenated SQL string.",
+            "3. Impact: Database compromise and unauthorized record access.",
+        ],
+    },
+    "JAVA003": {
+        "owasp": "A03:2021 Injection",
+        "nist_ssdf": "PW.5.1",
+        "why_dangerous": "Passing dynamic strings to Java Runtime.getRuntime().exec() or ProcessBuilder risks arbitrary OS command execution.",
+        "attack_flow": [
+            "1. Entry: Attacker controls argument passed to external process call.",
+            "2. Sink: JVM spawns OS process via Runtime.exec / ProcessBuilder.",
+            "3. Impact: Host operating-system command execution.",
+        ],
+    },
+    "JAVA004": {
+        "owasp": "A08:2021 Software & Data Integrity",
+        "nist_ssdf": "PW.5.2",
+        "why_dangerous": "Java ObjectInputStream.readObject() and XMLDecoder instantiate arbitrary gadget chains from untrusted byte streams before cast checks occur.",
+        "attack_flow": [
+            "1. Entry: Attacker sends crafted Java serialized object payload.",
+            "2. Sink: ObjectInputStream.readObject() triggers gadget chain execution.",
+            "3. Impact: Pre-authentication Remote Code Execution (RCE).",
+        ],
+    },
+    "PY008": {
+        "owasp": "A08:2021 Software & Data Integrity",
+        "nist_ssdf": "PW.4.1",
+        "why_dangerous": "Loading DLLs or shared libraries (ctypes.WinDLL/CDLL) via relative or dynamic paths lets attackers plant a malicious .dll/.so in the search path (DLL Injection / Hijacking).",
+        "attack_flow": [
+            "1. Entry: Attacker places malicious DLL in writable working/upload directory or controls library name.",
+            "2. Sink: ctypes.WinDLL/CDLL resolves relative path and executes DllMain immediately.",
+            "3. Impact: Native DLL injection and full process/OS takeover.",
+        ],
+    },
+    "JAVA005": {
+        "owasp": "A08:2021 Software & Data Integrity",
+        "nist_ssdf": "PW.4.1",
+        "why_dangerous": "Calling Java System.load() or System.loadLibrary() with an untrusted or relative library name allows native JNI DLL/shared-object hijacking.",
+        "attack_flow": [
+            "1. Entry: Untrusted input or writable java.library.path directory supplies malicious native library.",
+            "2. Sink: JVM loads native binary into process memory via JNI.",
+            "3. Impact: Native DLL injection bypassing all JVM sandbox protections.",
+        ],
+    },
+    "CPP001": {
+        "owasp": "A08:2021 Software & Data Integrity",
+        "nist_ssdf": "PW.4.1",
+        "why_dangerous": "Calling Windows LoadLibrary/dlopen with a bare DLL name or variable triggers OS search-order hijacking, allowing a planted DLL in the app folder to execute.",
+        "attack_flow": [
+            "1. Entry: Malicious DLL is dropped into application or current working directory.",
+            "2. Sink: LoadLibraryA/W searches local directories before System32 and runs DllMain.",
+            "3. Impact: Arbitrary native code execution (DLL Search-Order Hijacking / Injection).",
+        ],
+    },
+    "PY009": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Exposing /admin routes without authentication decorators—or running Flask with debug=True (which exposes the interactive Werkzeug Python console)—grants unauthorized control.",
+        "attack_flow": [
+            "1. Entry: External user requests /admin endpoint or triggers debug traceback.",
+            "2. Sink: Handler executes without auth check or exposes interactive debug console.",
+            "3. Impact: Administrative privilege escalation or remote code execution.",
+        ],
+    },
+    "JS007": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Defining Express /admin routes without authentication and admin-role middleware allows unauthenticated visitors to invoke administrative actions.",
+        "attack_flow": [
+            "1. Entry: Direct HTTP request sent to /admin/* endpoint.",
+            "2. Sink: Express route callback runs directly with no auth middleware guard.",
+            "3. Impact: Unauthorized administrative access.",
+        ],
+    },
+    "JAVA006": {
+        "owasp": "A01:2021 Broken Access Control",
+        "nist_ssdf": "PW.1.3",
+        "why_dangerous": "Spring /admin endpoints lacking method-level @PreAuthorize/@Secured annotations risk accidental public exposure if global URL matchers drift.",
+        "attack_flow": [
+            "1. Entry: Caller invokes /admin controller mapping directly.",
+            "2. Sink: Controller method lacks explicit @PreAuthorize(\"hasRole('ADMIN')\") guard.",
+            "3. Impact: Broken access control on administrative operations.",
+        ],
+    },
 }
 
 TEST_PATH_TOKENS = {"tests", "test", "examples", "example", "docs", "fixtures", "fixture", "benchmarks", "demo"}

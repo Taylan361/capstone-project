@@ -166,6 +166,24 @@ def _fallback_hardened_snippet(finding: dict) -> str:
         return "app.get('/api/search', rateLimit({ windowMs: 60000, max: 60 }), (req, res) => { res.json({ ok: true }); });"
     if rule_id in {"SEC001", "SEC002", "SEC003"}:
         return "import os\napi_key = os.environ.get('APP_API_KEY')"
+    if rule_id == "PY007":
+        return "from pathlib import Path\nsafe_path = (BASE_DIR / Path(filename).name).resolve()\nassert safe_path.is_relative_to(BASE_DIR)\nsafe_path.write_bytes(data)"
+    if rule_id == "PY008":
+        return "import ctypes\nlib = ctypes.CDLL('/usr/lib/libverified.so')"
+    if rule_id == "PY009":
+        return "@app.route('/admin')\n@login_required\n@admin_required\ndef admin_panel():\n    return {'ok': True}"
+    if rule_id == "JS006":
+        return "const safeFile = path.resolve(UPLOAD_DIR, path.basename(userFile));\nif (!safeFile.startsWith(UPLOAD_DIR)) throw new Error('Invalid path');\nawait fs.promises.writeFile(safeFile, data);"
+    if rule_id == "JS007":
+        return "app.get('/admin', requireAuth, requireAdminRole, (req, res) => { res.json({ ok: true }); });"
+    if rule_id == "JAVA001":
+        return "Path target = baseDir.resolve(Paths.get(fileName).getFileName()).normalize();\nif (!target.startsWith(baseDir)) throw new SecurityException(\"Path traversal\");\nFiles.write(target, bytes);"
+    if rule_id == "JAVA002":
+        return "PreparedStatement ps = conn.prepareStatement(\"SELECT * FROM users WHERE id = ?\");\nps.setString(1, userId);"
+    if rule_id == "JAVA005":
+        return "System.load(\"/opt/trusted/lib/libnative.so\");"
+    if rule_id == "CPP001":
+        return "HMODULE hMod = LoadLibraryExW(L\"C:\\\\Windows\\\\System32\\\\bcrypt.dll\", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);"
     if rule_id in {"PKG001", "PKG002"}:
         return '"scripts": { "build": "tsc --noEmit" }'
     return "// Apply parameterized API or strict allowlist validation"

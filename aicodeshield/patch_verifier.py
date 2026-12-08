@@ -11,6 +11,7 @@ from pathlib import Path
 from .scanner import (
     CONNECTION_URI_SECRET_PATTERN,
     PEM_PRIVATE_KEY_PATTERN,
+    SOURCE_SUFFIXES,
     STANDALONE_TOKEN_PATTERN,
     _source_findings,
 )
@@ -123,6 +124,11 @@ def _check_syntax(file_path: str, candidate_code: str) -> tuple[bool, str]:
                 return False, "node_check_syntax_error"
         return True, "js_balanced_syntax_ok"
 
+    if ext in {".java", ".c", ".cpp", ".cc", ".h", ".hpp"}:
+        if not _check_js_balanced_syntax(dedented):
+            return False, "java_or_cpp_unbalanced_delimiters_or_quotes"
+        return True, "java_or_cpp_balanced_syntax_ok"
+
     if ext == ".json":
         try:
             json.loads(dedented)
@@ -139,7 +145,7 @@ def _check_syntax(file_path: str, candidate_code: str) -> tuple[bool, str]:
 
 def _security_rescan(file_path: str, candidate_code: str) -> tuple[bool, list[str]]:
     ext = Path(file_path or "snippet.py").suffix.lower()
-    rescan_path = file_path if ext in {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html"} else "snippet.py"
+    rescan_path = file_path if ext in SOURCE_SUFFIXES else "snippet.py"
     residual = [
         item["rule_id"]
         for item in _source_findings(rescan_path, candidate_code)

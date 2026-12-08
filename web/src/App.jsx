@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-const SOURCE_SUFFIXES = new Set(['.py', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.html', '.htm', '.json', '.txt']);
+const SOURCE_SUFFIXES = new Set(['.py', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.html', '.htm', '.java', '.c', '.cpp', '.cc', '.h', '.hpp', '.json', '.txt']);
 const SKIP_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.mypy_cache', '.pytest_cache', 'dist', 'build']);
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_LOCKFILE_BYTES = 5 * 1024 * 1024;
@@ -40,14 +40,17 @@ function fileIsSupported(file) {
 
 function categoryForFinding(finding) {
   const rule = finding.rule_id || '';
+  if (rule === 'PY008' || rule === 'JAVA005' || rule === 'CPP001') return 'DLL & Native Library Injection (CWE-427)';
+  if (rule === 'PY007' || rule === 'JS006' || rule === 'JAVA001') return 'Arbitrary File Overwrite & Path Traversal (CWE-22)';
+  if (rule === 'PY009' || rule === 'JS007' || rule === 'JAVA006' || rule === 'WEB009') return 'Admin Panel Exposure & Access Control';
   if (rule.startsWith('XFILE')) return 'Cross-File Taint Propagation';
   if (rule === 'PY005' || rule === 'JS003' || rule === 'WEB006') return 'Cross-Site Scripting (XSS)';
-  if (rule === 'PY001' || rule === 'PY002' || rule === 'PY003' || rule === 'PY004' || rule === 'JS001' || rule === 'JS002' || rule === 'JS004') {
-    return 'Code & SQL / Command Injection';
+  if (rule === 'PY001' || rule === 'PY002' || rule === 'PY003' || rule === 'PY004' || rule === 'JS001' || rule === 'JS002' || rule === 'JS004' || rule === 'JAVA002' || rule === 'JAVA003' || rule === 'JAVA004') {
+    return 'Code, SQL & Command Injection';
   }
   if (rule.startsWith('SEC')) return 'Hardcoded Secrets & Credentials';
   if (rule.startsWith('PKG')) return 'Supply-Chain & Lifecycle Scripts';
-  return 'Rate-Limiting & HTTP Security Headers';
+  return 'Website Headers, TLS, CORS & Hardening';
 }
 
 function App() {
@@ -472,7 +475,7 @@ function App() {
                   <Icon name="git" size={15} /> GitHub Repo URL
                 </button>
                 <button type="button" className={`intake-tab ${intakeTab === 'website' ? 'active' : ''}`} onClick={() => setIntakeTab('website')}>
-                  <Icon name="globe" size={15} /> Website URL (Passive)
+                  <Icon name="globe" size={15} /> Website Security Scan
                 </button>
               </div>
 
@@ -481,7 +484,7 @@ function App() {
                   <div className="folder-action-row">
                     <div className="folder-desc">
                       <strong>Analyze Local Project Directory</strong>
-                      <span>Runs two-pass Python AST &amp; cross-file taint tracking across `.py`, `.js/.ts`, `.html`, and package manifests.</span>
+                      <span>Scans Python, JS/TS, Java, C/C++, HTML &amp; manifests for XSS, SQLi, File Overwrite, DLL Injection, Admin routes &amp; CVEs.</span>
                     </div>
                     <button className="button button-primary" onClick={() => fileInput.current?.click()} disabled={loading}>
                       {loading ? <span className="spinner" /> : <Icon name="scan" size={16} />}
@@ -493,7 +496,7 @@ function App() {
 
                 {intakeTab === 'github' && (
                   <form className="intake-form" onSubmit={scanGithubRepo}>
-                    <input className="intake-input" type="url" placeholder="https://github.com/owner/repository" value={githubUrl} onChange={(e) => setGithubUrl(e.target.value)} required />
+                    <input className="intake-input" type="text" placeholder="https://github.com/owner/repository or owner/repo" value={githubUrl} onChange={(e) => setGithubUrl(e.target.value)} required />
                     <button className="button button-primary" type="submit" disabled={loading || !githubUrl.trim()}>
                       {loading ? 'Fetching…' : 'Scan GitHub Repo'}
                     </button>
@@ -503,13 +506,13 @@ function App() {
 
                 {intakeTab === 'website' && (
                   <form className="intake-form" onSubmit={scanWebsitePassive}>
-                    <input className="intake-input" type="url" placeholder="https://authorized-target.example" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
+                    <input className="intake-input" type="text" placeholder="taylanhomes.com or https://taylanhomes.com" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
                     <button className="button button-primary" type="submit" disabled={loading || !websiteUrl.trim() || !websiteAuthorized}>
-                      {loading ? 'Checking…' : 'Run Passive Check'}
+                      {loading ? 'Auditing Domain…' : 'Scan Website Security'}
                     </button>
                     <label className="auth-check">
                       <input type="checkbox" checked={websiteAuthorized} onChange={(e) => setWebsiteAuthorized(e.target.checked)} />
-                      <span>I confirm explicit authorization to inspect this host (Single-GET passive header inspection only; missing RateLimit headers are informational).</span>
+                      <span>I confirm authorization to assess this domain (14-point audit: TLS/SSL, CSP/HSTS/Clickjacking, CORS, Cookies, Leaked Server Versions, Exposed Admin Paths &amp; robots.txt, Forms/Uploads &amp; DOM XSS).</span>
                     </label>
                   </form>
                 )}
@@ -561,6 +564,21 @@ function App() {
               <span>{error}</span>
               <button onClick={() => setError('')} aria-label="Dismiss error"><Icon name="close" size={16} /></button>
             </div>
+          )}
+
+          {report?.passive_inspection && (
+            <section className="telemetry-strip" style={{ marginBottom: '18px' }} aria-label="Website TLS and surface summary">
+              <span>Domain: <strong>{report.passive_inspection.validated_host}</strong></span>
+              <span>HTTP Status: <strong>{report.passive_inspection.http_status}</strong></span>
+              {report.passive_inspection.tls?.tls_version && (
+                <span>TLS: <strong>{report.passive_inspection.tls.tls_version}</strong> ({report.passive_inspection.tls.cipher})</span>
+              )}
+              {typeof report.passive_inspection.tls?.days_remaining === 'number' && (
+                <span>Cert Expiry: <strong>{report.passive_inspection.tls.days_remaining} days left</strong></span>
+              )}
+              <span>robots.txt: <strong>{report.passive_inspection.robots_txt_checked ? 'Inspected' : 'Absent/404'}</strong></span>
+              <span>security.txt: <strong>{report.passive_inspection.security_txt_present ? 'Published' : 'Missing'}</strong></span>
+            </section>
           )}
 
           {/* 5-CARD EXECUTIVE SUMMARY METRICS */}

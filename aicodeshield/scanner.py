@@ -11,7 +11,7 @@ MAX_FILE_BYTES = 1_048_576
 MAX_LOCKFILE_BYTES = 5_242_880
 LOCKFILE_NAMES = {"package-lock.json", "npm-shrinkwrap.json"}
 SKIP_DIRECTORIES = {".git", "node_modules", ".venv", "venv", "__pycache__", ".mypy_cache", ".pytest_cache", "dist", "build"}
-SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm"}
+SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".htm", ".java", ".c", ".cpp", ".cc", ".h", ".hpp"}
 
 LIFECYCLE_HOOKS = {"preinstall", "install", "postinstall", "preuninstall", "postuninstall", "prepare", "prepublish"}
 SUSPICIOUS_SCRIPT_PATTERN = re.compile(
@@ -104,6 +104,36 @@ RULES = [
         "extensions": {".py"},
     },
     {
+        "id": "PY007",
+        "cwe": "CWE-22",
+        "pattern": re.compile(r"\bopen\s*\([^,]+,\s*['\"][wa]b?\+?['\"]"),
+        "title": "Arbitrary file overwrite / path traversal via dynamic write path",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Resolve paths via Path(base_dir, os.path.basename(filename)).resolve() and verify resolved_path.is_relative_to(base_dir) before writing.",
+        "extensions": {".py"},
+    },
+    {
+        "id": "PY008",
+        "cwe": "CWE-427",
+        "pattern": re.compile(r"\bctypes\.(?:WinDLL|CDLL|OleDLL|PyDLL|(?:windll|cdll)\.LoadLibrary)\s*\("),
+        "title": "DLL / shared-library injection via untrusted or relative library path",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Load native DLLs/shared objects only from verified absolute system paths with signature/hash verification; never pass user-controlled or relative paths.",
+        "extensions": {".py"},
+    },
+    {
+        "id": "PY009",
+        "cwe": "CWE-306",
+        "pattern": re.compile(r"\bapp\.run\s*\([^\n]*\bdebug\s*=\s*True"),
+        "title": "Unprotected admin route or production debug console exposure",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Protect /admin routes with strict authentication & RBAC decorators (@login_required, @admin_required), hide admin paths behind VPN/IP allowlists, and set debug=False.",
+        "extensions": {".py"},
+    },
+    {
         "id": "JS001",
         "cwe": "CWE-78",
         "pattern": re.compile(r"\b(?:child_process|childProcess)\s*\.\s*exec(?:Sync)?\s*\("),
@@ -156,6 +186,106 @@ RULES = [
         "confidence": "low",
         "remediation": "Attach rate-limiting middleware (e.g. express-rate-limit) to public or authentication/search routes to mitigate DoS bursts.",
         "extensions": {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"},
+    },
+    {
+        "id": "JS006",
+        "cwe": "CWE-22",
+        "pattern": re.compile(
+            r"\bfs(?:\.promises)?\s*\.\s*(?:writeFile|writeFileSync|appendFile|createWriteStream)\s*\(\s*(?:`[^`]*\$\{|[^,)'\"]*\+|req\.)"
+        ),
+        "title": "Arbitrary file overwrite / path traversal in Node.js filesystem write",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Sanitize filenames with path.basename(), resolve inside a dedicated upload directory, and verify resolvedPath.startsWith(SAFE_BASE_DIR) before writing.",
+        "extensions": {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"},
+    },
+    {
+        "id": "JS007",
+        "cwe": "CWE-306",
+        "pattern": re.compile(
+            r"\b(?:app|router)\s*\.\s*(?:get|post|put|delete|use)\s*\(\s*['\"]/admin(?:/[^'\"]*)?['\"]\s*,\s*(?:async\s*)?\(\s*req\b"
+        ),
+        "title": "Unauthenticated Express /admin route handler missing auth middleware",
+        "severity": "high",
+        "confidence": "medium",
+        "remediation": "Insert authentication and admin-role authorization middleware (e.g. requireAuth, requireAdmin) before /admin route handlers and restrict admin panel IP access.",
+        "extensions": {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"},
+    },
+    {
+        "id": "JAVA001",
+        "cwe": "CWE-22",
+        "pattern": re.compile(
+            r"(?:\bnew\s+(?:FileOutputStream|FileWriter|RandomAccessFile)\s*\(\s*(?![\"'])[^)]+"
+            r"|\bFiles\.write(?:String)?\s*\(\s*Paths\.get\s*\(\s*(?![\"'])[^)]+"
+            r"|\.transferTo\s*\(\s*new\s+File\s*\(\s*(?![\"'])[^)]+)"
+        ),
+        "title": "Java arbitrary file overwrite / path traversal via unvalidated file path",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Normalize target path with baseDir.resolve(fileName).normalize() and enforce if (!target.startsWith(baseDir)) throw new SecurityException() before writing files.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "JAVA002",
+        "cwe": "CWE-89",
+        "pattern": re.compile(
+            r"(?i)\.\s*(?:executeQuery|executeUpdate|execute|prepareStatement)\s*\(\s*\"[^\"]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^\"]*\"\s*\+"
+        ),
+        "title": "Java SQL injection via string concatenation in JDBC query",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Use PreparedStatement with '?' parameter placeholders (stmt.setString(1, value)) instead of string concatenation.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "JAVA003",
+        "cwe": "CWE-78",
+        "pattern": re.compile(r"(?:\bRuntime\.getRuntime\(\)\.exec\s*\(|\bnew\s+ProcessBuilder\s*\([^)]*\+)"),
+        "title": "Java OS command execution via Runtime.exec / ProcessBuilder",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Pass a fixed executable and validated argument array to ProcessBuilder without invoking a shell interpreter.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "JAVA004",
+        "cwe": "CWE-502",
+        "pattern": re.compile(r"\b(?:ObjectInputStream|XMLDecoder)\b[^;]*\.readObject\s*\(|\.readObject\s*\(\s*\)"),
+        "title": "Java unsafe deserialization (ObjectInputStream / XMLDecoder)",
+        "severity": "high",
+        "confidence": "medium",
+        "remediation": "Avoid Java native ObjectInputStream on untrusted streams; use JSON/Protobuf or enforce a strict ObjectInputFilter allowlist.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "JAVA005",
+        "cwe": "CWE-427",
+        "pattern": re.compile(r"\b(?:System|Runtime\.getRuntime\(\))\.(?:load|loadLibrary)\s*\(\s*(?:(?![\"'])[A-Za-z_]|[\"'](?![/\\]|[A-Za-z]:\\\\))"),
+        "title": "Java native DLL / JNI library injection via untrusted search path",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Load JNI native libraries exclusively via System.load() with a canonical, root-owned absolute path and verify library cryptographic checksums.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "JAVA006",
+        "cwe": "CWE-306",
+        "pattern": re.compile(r"@(?:GetMapping|PostMapping|PutMapping|DeleteMapping|RequestMapping)\s*\(\s*(?:value\s*=\s*)?\"/admin(?:/[^\"]*)?\""),
+        "title": "Spring /admin endpoint declared without method-level @PreAuthorize/@Secured guard",
+        "severity": "medium",
+        "confidence": "medium",
+        "remediation": "Annotate /admin controllers with @PreAuthorize(\"hasRole('ADMIN')\") and restrict external network exposure of management endpoints.",
+        "extensions": {".java"},
+    },
+    {
+        "id": "CPP001",
+        "cwe": "CWE-427",
+        "pattern": re.compile(r"\b(?:LoadLibraryA|LoadLibraryW|LoadLibrary|LoadLibraryExA|LoadLibraryExW|dlopen)\s*\(\s*(?:(?![\"'])[A-Za-z_]|[\"'](?![/\\]|[A-Za-z]:\\\\))"),
+        "title": "Native C/C++ DLL injection risk (unqualified or dynamic LoadLibrary/dlopen)",
+        "severity": "high",
+        "confidence": "high",
+        "remediation": "Pass a fully qualified absolute path to LoadLibraryExW with LOAD_LIBRARY_SEARCH_SYSTEM32 (or verified absolute path in dlopen) to prevent DLL search-order hijacking.",
+        "extensions": {".c", ".cpp", ".cc", ".h", ".hpp"},
     },
     {
         "id": "SEC001",
@@ -448,6 +578,46 @@ class _PythonSecurityAstVisitor(ast.NodeVisitor):
                 trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}" if origin else None
                 self._add(node, "PY005", taint_trace=trace)
 
+        elif func_name == "open" and len(node.args) >= 2:
+            mode_arg = node.args[1]
+            if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str) and any(m in mode_arg.value for m in ("w", "a", "+")):
+                is_dyn, origin = _is_dynamic_expr(node.args[0], tainted_map)
+                if is_dyn:
+                    trace = f"{self.relative_path}:{origin} -> open(mode='{mode_arg.value}') at line {lineno}" if origin else None
+                    self._add(node, "PY007", taint_trace=trace)
+
+        elif func_name.endswith((".write_text", ".write_bytes")) and isinstance(node.func, ast.Attribute):
+            is_dyn, origin = _is_dynamic_expr(node.func.value, tainted_map)
+            if is_dyn:
+                self._add(node, "PY007", taint_trace=origin)
+
+        elif func_name in {
+            "ctypes.WinDLL",
+            "ctypes.CDLL",
+            "ctypes.OleDLL",
+            "ctypes.PyDLL",
+            "ctypes.windll.LoadLibrary",
+            "ctypes.cdll.LoadLibrary",
+            "WinDLL",
+            "CDLL",
+        } and node.args:
+            first_arg = node.args[0]
+            is_abs_const = (
+                isinstance(first_arg, ast.Constant)
+                and isinstance(first_arg.value, str)
+                and (first_arg.value.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", first_arg.value))
+            )
+            if not is_abs_const:
+                _, origin = _is_dynamic_expr(first_arg, tainted_map)
+                trace = f"{self.relative_path}:{origin} -> {func_name}() at line {lineno}" if origin else None
+                self._add(node, "PY008", taint_trace=trace)
+
+        elif func_name.endswith(".run") and any(
+            kw.arg == "debug" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+            for kw in node.keywords
+        ):
+            self._add(node, "PY009")
+
         self.generic_visit(node)
 
     def _check_route_rate_limit(self, node):
@@ -464,6 +634,17 @@ class _PythonSecurityAstVisitor(ast.NodeVisitor):
         )
         if is_route and not has_limiter_decorator and not self.file_has_rate_limiter:
             self._add(node, "PY006")
+
+        is_admin_route = any(
+            re.search(r"\b(?:app|router|bp|blueprint)\.(?:route|get|post|put|delete)\s*\(\s*['\"]/admin(?:/|['\"])", dec)
+            for dec in decorator_texts
+        )
+        has_auth_decorator = any(
+            re.search(r"(?i)\b(?:login_required|admin_required|jwt_required|auth|roles_required|permission_required)\b", dec)
+            for dec in decorator_texts
+        )
+        if is_admin_route and not has_auth_decorator:
+            self._add(node, "PY009")
 
 
 def _extract_python_sink_wrappers(relative_path: str, content: str) -> dict[tuple[str, str], dict]:
@@ -745,7 +926,7 @@ def _iter_project_files(root: Path):
 def _is_comment_line(extension: str, stripped_line: str) -> bool:
     if extension == ".py":
         return stripped_line.startswith("#")
-    if extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}:
+    if extension in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".java", ".c", ".cpp", ".cc", ".h", ".hpp"}:
         return stripped_line.startswith(("//", "/*", "*"))
     return False
 
@@ -857,7 +1038,9 @@ def _source_findings(relative_path: str, content: str):
             if extension not in rule.get("extensions", SOURCE_SUFFIXES):
                 continue
             rule_id = rule["id"]
-            if ast_parsed_cleanly and rule_id in {"PY001", "PY002", "PY003", "PY004", "PY005", "PY006"}:
+            if ast_parsed_cleanly and rule_id in {"PY001", "PY002", "PY003", "PY004", "PY005", "PY006", "PY007", "PY008", "PY009"}:
+                continue
+            if rule_id == "JAVA006" and any(tok in content for tok in ("@PreAuthorize", "@Secured", "@RolesAllowed")):
                 continue
             if rule_id == "JS005" and js_file_has_rate_limit:
                 continue
