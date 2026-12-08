@@ -49,7 +49,7 @@ SOURCEMAP_PATTERN = re.compile(r"(?i)(?:sourceMappingURL=\S+\.map\b|['\"][^'\"]+
 
 
 def normalize_website_url(raw_url: str) -> str:
-    """Allow bare domain inputs like 'taylanhomes.com' by normalizing to 'https://taylanhomes.com'."""
+    """Allow bare domain inputs like 'example.com' by normalizing to 'https://example.com'."""
     if not isinstance(raw_url, str):
         raise ValueError("Provide a valid website domain or HTTPS URL.")
     cleaned = raw_url.strip()

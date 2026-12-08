@@ -218,11 +218,11 @@ class Cycle3FeatureTests(unittest.TestCase):
         self.assertIn("PW.5.1", md)
 
     def test_bare_domain_normalization_and_14_point_website_audit(self):
-        self.assertEqual("https://taylanhomes.com", normalize_website_url("taylanhomes.com"))
-        self.assertEqual("https://taylanhomes.com/listings", normalize_website_url("taylanhomes.com/listings"))
+        self.assertEqual("https://example.com", normalize_website_url("example.com"))
+        self.assertEqual("https://example.com/listings", normalize_website_url("example.com/listings"))
 
         findings = evaluate_passive_web_response(
-            "https://taylanhomes.com",
+            "https://example.com",
             headers={
                 "Server": "nginx/1.18.0",
                 "X-Powered-By": "PHP/8.1.2",
@@ -233,7 +233,7 @@ class Cycle3FeatureTests(unittest.TestCase):
             body_text=(
                 '<html><body>'
                 '<a href="/admin/login">Admin Panel</a>'
-                '<form method="POST" action="http://taylanhomes.com/upload">'
+                '<form method="POST" action="http://example.com/upload">'
                 '<input type="file" name="doc">'
                 '</form>'
                 '<script src="http://cdn.example.com/app.js"></script>'

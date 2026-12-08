@@ -506,7 +506,7 @@ function App() {
 
                 {intakeTab === 'website' && (
                   <form className="intake-form" onSubmit={scanWebsitePassive}>
-                    <input className="intake-input" type="text" placeholder="taylanhomes.com or https://taylanhomes.com" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
+                    <input className="intake-input" type="text" placeholder="example.com or https://example.com" value={websiteUrl} onChange={(e) => setWebsiteUrl(e.target.value)} required />
                     <button className="button button-primary" type="submit" disabled={loading || !websiteUrl.trim() || !websiteAuthorized}>
                       {loading ? 'Auditing Domain…' : 'Scan Website Security'}
                     </button>
